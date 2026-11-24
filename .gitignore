@@ -82,3 +82,7 @@ desktop.ini
 *.key
 *.pem
 secrets.json
+
+# ---------- 本地交付包 ----------
+_dist/
+*.zip
