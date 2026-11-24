@@ -1,0 +1,84 @@
+# ============================================================
+#  渤海海洋环境智能预报系统 —— 忽略规则
+#  原则：只提交「源代码 + 文档」，一切数据、模型权重、产物均不入库
+# ============================================================
+
+# ---------- 大数据文件 ----------
+*.npy
+*.npz
+*.nc
+*.nc4
+*.grib
+*.grib2
+*.zip
+*.tar
+*.gz
+
+# ---------- 模型权重 ----------
+*.model
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# ---------- forecast_system 数据目录 ----------
+forecast_system/processed_data/
+forecast_system/processed_data_*/
+forecast_system/regions_models_DTS/
+forecast_system/regions_models_COP/
+forecast_system/TXT_DTS/
+forecast_system/land_mask/
+forecast_system/mean_data/
+
+# ---------- PYQTUIv7 数据目录 ----------
+PYQTUIv7/NC/
+PYQTUIv7/UserData/
+PYQTUIv7/LandMaskData/
+PYQTUIv7/SSDAverageData/
+PYQTUIv7/RecordData/
+PYQTUIv7/TrainedModel/
+PYQTUIv7/PreandLoss/
+
+# ---------- 打包 / 构建产物 ----------
+PYQTUIv7/UI
+PYQTUIv7/build/
+PYQTUIv7/dist/
+PYQTUIv7/__pycache__/
+forecast_system/__pycache__/
+
+# ---------- 运行导出物 ----------
+PYQTUIv7/PreSSD.xlsx
+PYQTUIv7/npy.png
+forecast_system/npy.png
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.ipynb_checkpoints/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---------- IDE / 编辑器 ----------
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# ---------- 操作系统 ----------
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ---------- 密钥与本地配置（切勿提交） ----------
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets.json
