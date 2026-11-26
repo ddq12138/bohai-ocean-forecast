@@ -12,6 +12,39 @@ from ocean_models_DTS import *
 from ocean_models_COP import *
 
 
+# --------------------------------------------------------------------------
+# 设备与权重加载工具
+# --------------------------------------------------------------------------
+# 原实现在构造张量和模型时无条件调用 .cuda()，在无 GPU 的机器上必然崩溃，
+# 与代码里「使用 CPU 进行预测」的回退分支自相矛盾。这里统一做设备探测。
+#
+# MODEL_MODE 控制模型前向语义：
+#   "legacy" —— 与历史训练权重完全一致的前向（默认，保证已有 .model 可用）
+#   "fixed"  —— 修复版前向（输出头加激活、去 Transformer 后 ReLU、加位置编码）
+# 需要重新训练时才切到 "fixed"。
+MODEL_MODE = "legacy"
+
+
+def resolve_device():
+    """返回可用的 torch 设备：有 CUDA 用 GPU，否则退回 CPU。"""
+    import torch
+
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def torch_load_safe(path, device):
+    """
+    加载 checkpoint。显式指定 map_location，避免「GPU 训练的权重在 CPU 上加载失败」；
+    优先关闭 weights_only 以兼容旧格式，旧版本 torch 不支持该参数时自动回退。
+    """
+    import torch
+
+    try:
+        return torch.load(path, map_location=device, weights_only=False)
+    except TypeError:
+        return torch.load(path, map_location=device)
+
+
 class ModelPredictionWidget(QWidget):
     def __init__(self, parent, output_dir):
         super().__init__(parent)
@@ -38,10 +71,8 @@ class ModelPredictionWidget(QWidget):
         data_layout = QHBoxLayout()
 
         # 移除数据目录选择和日期选择，自动使用处理后的数据
-        data_layout.addWidget(QLabel("变量组:"))
-        self.model_group_combo = QComboBox()
-        self.model_group_combo.addItems(["海表温度/盐度/密度", "叶绿素/溶解氧/初级生产力"])
-        data_layout.addWidget(self.model_group_combo)
+        # 注意：此处原有第二份重复创建的 model_group_combo（未连接任何信号），
+        # 已在本次修复中移除。下拉框统一由下方「模型组」那一份负责。
 
         # 添加日期显示
         self.dates_label = QLabel("可用日期: 无")
@@ -372,10 +403,12 @@ class ModelPredictionWidget(QWidget):
             self.valid_regions,  # 传递区域列表
             model_group,
             self.region_model_dir_dts,  # 第一组模型目录
-            self.region_model_dir_cop  # 第二组模型目录
+            self.region_model_dir_cop,  # 第二组模型目录
+            MODEL_MODE,  # legacy（兼容已训练权重）/ fixed（修复版前向）
         )
         self.predict_thread.progress_signal.connect(self.update_progress)
         self.predict_thread.finished_signal.connect(lambda results, group: self.prediction_completed(results, group))
+        self.predict_thread.failed_signal.connect(lambda msg, group: self.prediction_failed(msg, group))
         self.predict_thread.start()
 
         self.progress_label.setText("全区域预测进行中...")
@@ -386,6 +419,11 @@ class ModelPredictionWidget(QWidget):
 
     def prediction_completed(self, full_results, model_group):
         """全区域预测完成 - 添加模型组参数"""
+        if not full_results:
+            # 双保险：正常流程下空结果会走 prediction_failed，这里防止误报成功
+            self.prediction_failed("预测结果为空", model_group)
+            return
+
         # 根据模型组存储结果
         if model_group == 1:
             self.complete_prediction_group1 = full_results
@@ -405,6 +443,11 @@ class ModelPredictionWidget(QWidget):
         self.update_all_plots()
 
         self.progress_label.setText(f"全区域预测完成! 有效区域: {len(self.valid_regions)}个")
+
+    def prediction_failed(self, message, model_group):
+        """预测失败：明确提示，不再伪装成「完成」。"""
+        self.progress_label.setText(f"预测失败（模型组 {model_group}）: {message}")
+        print(f"[预测失败] 模型组 {model_group}: {message}")
 
     def update_all_plots(self):
         """更新所有标签页的可视化"""
@@ -699,11 +742,15 @@ class ModelPredictionWidget(QWidget):
 class PredictionThread(QThread):
     progress_signal = pyqtSignal(str)
     finished_signal = pyqtSignal(dict, int)  # 添加模型组参数
+    failed_signal = pyqtSignal(str, int)     # 预测失败：(错误信息, 模型组)
 
     def __init__(self, output_dir, dates, regions, model_group=1,
                  region_model_dir_dts="./regions_models_DTS",
-                 region_model_dir_cop="./regions_models_COP"):
+                 region_model_dir_cop="./regions_models_COP",
+                 model_mode="legacy"):
         super().__init__()
+        self.model_mode = model_mode
+        self.failure_reason = ""
         self.output_dir = output_dir
         self.dates = dates
         self.regions = regions
@@ -740,14 +787,23 @@ class PredictionThread(QThread):
 
             # 发送完成信号
             self.progress_signal.emit(f"预测完成，结果变量: {list(self.combined_results.keys())}")
+
+            # 空结果不等于成功：全部区域都失败时必须让界面知道
+            if not self.combined_results:
+                self.failed_signal.emit(
+                    "所有区域均未产生预测结果，请检查模型文件与输入数据是否齐全", self.model_group
+                )
+                return
+
             self.finished_signal.emit(self.combined_results, self.model_group)
 
         except Exception as e:
             self.progress_signal.emit(f"线程错误: {str(e)}")
             import traceback
             traceback.print_exc()
-            # 发送空结果表示失败
-            self.finished_signal.emit({}, self.model_group)
+            # 原实现失败时仍 emit 空 dict，界面会显示「全区域预测完成」，
+            # 把失败伪装成成功。这里改为独立的失败信号。
+            self.failed_signal.emit(str(e), self.model_group)
 
     def load_group1_data(self, dates, region_id):
         """加载第一组变量数据（温度、盐度、密度）"""
@@ -861,31 +917,31 @@ class PredictionThread(QThread):
                 elif os.path.exists(file_path2):
                     file_path = file_path2
                 else:
-                    # 如果日期不存在但还有其他日期，使用最接近的日期
-                    all_files = [f for f in os.listdir(folder) if f.startswith(prefix) and f.endswith(".npy")]
-                    if all_files:
-                        # 获取最接近的日期文件
-                        closest_file = sorted(all_files)[-1]
-                        file_path = os.path.join(folder, closest_file)
-                        self.progress_signal.emit(f"使用替代文件: {closest_file} 代替 {date}")
-                    else:
-                        self.progress_signal.emit(f"警告: {date} 的 {var_name} 数据缺失")
-                        data_dict[var_name].append(np.zeros((8, 8)))
-                        continue
+                    # 缺失日期必须显式失败。原实现用 sorted(all_files)[-1] 兜底，
+                    # 会把字典序最大的文件反复当成任意缺失日期，导致 21 天输入
+                    # 序列可能全部是同一个文件（静默数据污染，且不报错）。
+                    self.progress_signal.emit(
+                        f"错误: {var_name} 缺少日期 {date} 的数据（目录: {folder}）"
+                    )
+                    self.failure_reason = f"{var_name} 缺少 {date} 的数据"
+                    return False
 
                 # 加载numpy文件
                 try:
                     array_data = np.load(file_path)
                     # 确保数据形状正确
                     if array_data.shape != (8, 8):
-                        self.progress_signal.emit(f"警告: 文件 {file_path} 形状异常: {array_data.shape}, 调整为 (8,8)")
-                        array_data = array_data[:8, :8] if array_data.shape[0] >= 8 and array_data.shape[
-                            1] >= 8 else np.zeros((8, 8))
+                        self.progress_signal.emit(
+                            f"错误: 文件 {file_path} 形状为 {array_data.shape}，期望 (8,8)"
+                        )
+                        self.failure_reason = f"{var_name} 形状异常"
+                        return False
 
                     data_dict[var_name].append(array_data)
                 except Exception as e:
                     self.progress_signal.emit(f"加载文件错误: {file_path} - {e}")
-                    data_dict[var_name].append(np.zeros((8, 8)))
+                    self.failure_reason = f"{var_name} 文件读取失败"
+                    return False
 
             return True
 
@@ -920,38 +976,42 @@ class PredictionThread(QThread):
             try:
                 import torch
 
+                device = resolve_device()
+
                 if self.model_group == 1:
                     # 第一组模型：海表温度、盐度、密度
-                    model = Model_DTS(region_str)
+                    model = Model_DTS(region_str, mode=self.model_mode, device=str(device))
                 else:
                     # 第二组模型：叶绿素、溶解氧、初级生产力
-                    model = Model_COP(region_str)
+                    model = Model_COP(region_str, mode=self.model_mode, device=str(device))
 
-                # 加载模型权重
-                state_dict = torch.load(model_path)
+                # 加载模型权重：显式 map_location，GPU 训练的权重也能在 CPU 上加载
+                state_dict = torch_load_safe(model_path, device)
 
-                # 提取STF_DFN子模型的状态字典
+                # 提取STF_DFN子模型的状态字典（去除 "Model.model." 前缀）
                 new_state_dict = {}
                 for key, value in state_dict.items():
-                    # 去除"Model.model."前缀
                     if key.startswith("Model.model."):
-                        new_key = key[12:]  # 去除前12个字符
-                        new_state_dict[new_key] = value
-                    # 或者如果键名已经是正确的
+                        new_state_dict[key[12:]] = value
                     else:
                         new_state_dict[key] = value
 
-                # 加载状态字典
-                model.model.load_state_dict(new_state_dict)
+                # 用 strict=False 加载，并显式报告不匹配情况，而不是静默成功
+                missing, unexpected = model.model.load_state_dict(new_state_dict, strict=False)
+                total_keys = len(model.model.state_dict())
+                if len(missing) >= total_keys:
+                    raise RuntimeError("权重键名与模型完全不匹配，请检查 checkpoint 格式")
+                if missing:
+                    self.progress_signal.emit(
+                        f"警告: 区域 {region_id} 有 {len(missing)}/{total_keys} 个参数未从权重加载"
+                    )
+                if unexpected:
+                    self.progress_signal.emit(
+                        f"警告: 区域 {region_id} 的权重中有 {len(unexpected)} 个多余键被忽略"
+                    )
+
                 model.eval()  # 设置为评估模式
-
-                # 安全移动到GPU
-                if torch.cuda.is_available():
-                    model.cuda()
-                else:
-                    self.progress_signal.emit("警告: 使用CPU进行预测")
-
-                self.progress_signal.emit(f"加载区域 {region_id} 模型成功")
+                self.progress_signal.emit(f"加载区域 {region_id} 模型成功（设备: {device}）")
             except Exception as e:
                 self.progress_signal.emit(f"加载模型失败: {e}")
                 import traceback
@@ -975,34 +1035,28 @@ class PredictionThread(QThread):
         else:
             self.progress_signal.emit(f"区域 {region_id} 数据加载完成")
 
-        # 转换为PyTorch张量
+        # 转换为PyTorch张量（设备由 resolve_device 决定，无 GPU 时自动走 CPU）
         import torch
+
+        device = resolve_device()
 
         # 根据模型组准备输入
         if self.model_group == 1:
             # 第一组变量：温度、盐度、密度VMD分量
-            sst_tensor = torch.from_numpy(data_dict['analysed_sst_deta']).float().unsqueeze(0).cuda()
-            sos_tensor = torch.from_numpy(data_dict['sos_deta']).float().unsqueeze(0).cuda()
-            vmd1_tensor = torch.from_numpy(data_dict['dos_vmd1']).float().unsqueeze(0).cuda()
-            vmd2_tensor = torch.from_numpy(data_dict['dos_vmd2']).float().unsqueeze(0).cuda()
-            vmd3_tensor = torch.from_numpy(data_dict['dos_vmd3']).float().unsqueeze(0).cuda()
+            sst_tensor = torch.from_numpy(data_dict['analysed_sst_deta']).float().unsqueeze(0).to(device)
+            sos_tensor = torch.from_numpy(data_dict['sos_deta']).float().unsqueeze(0).to(device)
+            vmd1_tensor = torch.from_numpy(data_dict['dos_vmd1']).float().unsqueeze(0).to(device)
+            vmd2_tensor = torch.from_numpy(data_dict['dos_vmd2']).float().unsqueeze(0).to(device)
+            vmd3_tensor = torch.from_numpy(data_dict['dos_vmd3']).float().unsqueeze(0).to(device)
 
             model_input = (vmd1_tensor, vmd2_tensor, vmd3_tensor, sst_tensor, sos_tensor)
-
-            # 移动到GPU
-            if torch.cuda.is_available():
-                model_input = tuple(tensor.cuda() for tensor in model_input)
         else:
             # 第二组变量：叶绿素、溶解氧、初级生产力
-            chl_tensor = torch.from_numpy(data_dict['chl_deta']).float().unsqueeze(0).cuda()
-            o2_tensor = torch.from_numpy(data_dict['o2_deta']).float().unsqueeze(0).cuda()
-            nppv_tensor = torch.from_numpy(data_dict['nppv_deta']).float().unsqueeze(0).cuda()
+            chl_tensor = torch.from_numpy(data_dict['chl_deta']).float().unsqueeze(0).to(device)
+            o2_tensor = torch.from_numpy(data_dict['o2_deta']).float().unsqueeze(0).to(device)
+            nppv_tensor = torch.from_numpy(data_dict['nppv_deta']).float().unsqueeze(0).to(device)
 
             model_input = (chl_tensor, o2_tensor, nppv_tensor)
-
-            # 移动到GPU
-            if torch.cuda.is_available():
-                model_input = tuple(tensor.cuda() for tensor in model_input)
 
         # 进行预测
         with torch.no_grad():

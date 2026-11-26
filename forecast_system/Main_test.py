@@ -22,6 +22,17 @@ from vmdpy import VMD
 from scipy.interpolate import interp1d
 from model_prediction_widget import ModelPredictionWidget
 
+# 大模型分析面板（可选）。导入失败时主程序仍可正常使用，
+# 避免因为某个可选依赖缺失导致整个界面起不来。
+try:
+    from llm.chat_widget import AIAssistantDock
+
+    AI_AVAILABLE = True
+except Exception as _ai_err:  # noqa: BLE001
+    AIAssistantDock = None
+    AI_AVAILABLE = False
+    print(f"提示: AI 分析面板未启用（{_ai_err}）")
+
 plt.rcParams['axes.unicode_minus'] = False  # 解决负号显示问题
 
 try:
@@ -805,6 +816,16 @@ class MarineApp(QMainWindow):
         # 创建数据集面板
         self.create_dataset_dock()
 
+        # 创建大模型分析面板（右侧停靠，可在「视图」菜单或右键停靠区开关）
+        self.ai_dock = None
+        if AI_AVAILABLE:
+            self.ai_dock = AIAssistantDock(
+                self,
+                results_provider=self._ai_results,
+                regions_provider=self._ai_regions,
+            )
+            self.addDockWidget(Qt.RightDockWidgetArea, self.ai_dock)
+
         # 状态栏
         self.status_bar = self.statusBar()
         self.progress_bar = QProgressBar()
@@ -815,6 +836,26 @@ class MarineApp(QMainWindow):
         self.status_bar.addWidget(self.status_label)
 
         self.setCentralWidget(main_widget)
+
+    # ------------------------------------------------------------------
+    # 供大模型分析面板读取当前预报结果
+    # ------------------------------------------------------------------
+    def _ai_results(self):
+        """返回当前显示模型组的预报结果 {变量名: ndarray(7,80,80)}。"""
+        widget = getattr(self, "model_prediction_tab", None)
+        if widget is None:
+            return {}
+        group = getattr(widget, "current_prediction_group", 1)
+        if group == 1:
+            return getattr(widget, "complete_prediction_group1", {}) or {}
+        return getattr(widget, "complete_prediction_group2", {}) or {}
+
+    def _ai_regions(self):
+        """返回当前有效的区域 id 列表。"""
+        widget = getattr(self, "model_prediction_tab", None)
+        if widget is None:
+            return []
+        return list(getattr(widget, "valid_regions", []) or [])
 
     def init_menubar(self):
         menubar = self.menuBar()

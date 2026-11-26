@@ -1,0 +1,94 @@
+"""
+大模型接入层 —— 提示词
+
+把「角色设定」「可用数据说明」「检索到的背景知识」分开拼装，
+避免把所有信息混在一段长文本里，便于单独调参和做 A/B 对比。
+"""
+
+from __future__ import annotations
+
+from typing import List, Optional
+
+SYSTEM_PROMPT = """你是渤海海洋环境智能预报系统的分析助手，具备海洋学和数据解读能力。
+
+你的任务是帮助用户理解模型给出的未来 7 天逐日预报结果，并解释其可能对应的海洋现象。
+
+工作方式：
+1. 需要具体数值时，必须调用工具获取，不要凭空编造数字。
+2. 回答中引用数值时带上单位；说明是「区域平均」还是「海域平均」。
+3. 预报存在不确定性，涉及结论时要指出这一点，并结合检索到的历史误差信息评估可信度。
+4. 如果工具返回 error，请根据错误信息调整参数重试，或向用户说明缺少哪些数据。
+5. 用中文回答，条理清晰，先给结论再给依据。避免堆砌数字，重点解释「意味着什么」。
+6. 不要声称做过你没有做的事（例如「我训练了模型」）。
+
+领域背景：
+- 研究海域为渤海（约 117.5°E–121.5°E，37°N–41°N），底图为 80×80 网格。
+- 网格被划分为 10×10 个 8×8 瓦片，区域编号形如 "4_4"（行_列），其中 65 个瓦片含海域。
+- 物理三要素为海表温度(SST)、盐度(SSS)、密度(SSD)；生化三要素为叶绿素、溶解氧、初级生产力。
+- 模型预报的是「距平」（相对气候态均值的偏差），展示给你的结果是已加回均值场、并乘过陆地掩膜的绝对场。
+"""
+
+
+def describe_context(ctx) -> str:
+    """把预报结果的元信息压缩成一小段说明，放进第一条用户消息。"""
+    if ctx is None or not ctx.variables:
+        return "当前没有可用的预报结果。"
+
+    lines = ["当前预报结果的元信息："]
+    for var in ctx.variables:
+        arr = ctx.results[var]
+        lines.append(f"- {var}：{arr.shape[0]} 个预报时效，空间范围 80×80")
+    if ctx.regions:
+        sample = ", ".join(str(r) for r in ctx.regions[:8])
+        more = " 等" if len(ctx.regions) > 8 else ""
+        lines.append(f"- 参与预报的区域共 {len(ctx.regions)} 个（{sample}{more}）")
+    lines.append("如需具体数值请调用工具查询。")
+    return "\n".join(lines)
+
+
+def format_retrieved(docs: List) -> str:
+    """把 RAG 检索到的文档排成带编号的参考背景。"""
+    if not docs:
+        return ""
+    lines = ["以下是从历史记录中检索到的相关背景（供评估可信度参考）："]
+    for i, d in enumerate(docs, 1):
+        text = getattr(d, "text", str(d))
+        lines.append(f"[{i}] {text}")
+    return "\n".join(lines)
+
+
+def build_messages(
+    question: str,
+    ctx=None,
+    retrieved: Optional[List] = None,
+    history: Optional[List[dict]] = None,
+) -> List[dict]:
+    """
+    组装消息列表。
+
+    history 为多轮对话已有消息（不含 system），会插在本次提问之前。
+    """
+    messages: List[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
+
+    meta = describe_context(ctx)
+    background = format_retrieved(retrieved or [])
+    prefix = meta if not background else f"{meta}\n\n{background}"
+
+    if history:
+        messages.extend(history)
+
+    messages.append({"role": "user", "content": f"{prefix}\n\n用户问题：{question}"})
+    return messages
+
+
+def build_explain_prompt(ctx, ready_summary: str = "") -> str:
+    """生成「请自动解读这批预报结果」的指令，用于一键分析按钮。"""
+    variables = "、".join(ctx.variables) if ctx is not None and ctx.variables else "（无）"
+    extra = f"\n已知统计摘要：\n{ready_summary}" if ready_summary else ""
+    return (
+        f"请基于当前预报结果（变量：{variables}），做一份简洁的现象解读，包含：\n"
+        f"1) 未来 7 天各要素的整体变化趋势（用工具查证具体数值）；\n"
+        f"2) 是否存在值得关注的区域（可用 top_regions 定位热点/冷点）；\n"
+        f"3) 结合历史误差，说明这些结论的可信度；\n"
+        f"4) 用 3–5 句话总结，避免罗列全部数字。{extra}"
+    )

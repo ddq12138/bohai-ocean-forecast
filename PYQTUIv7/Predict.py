@@ -494,7 +494,7 @@ class Model(nn.Module):
                                  land_mask_npy_input=land_mask,
                                  a_input=a,
                                  b_input=b,
-                                 c_input=c).cuda()
+                                 c_input=c).to(self.device)
         self.loss = Evaluation()
         self.opt = torch.optim.Adam(self.parameters(), lr=0.0001, weight_decay=1e-6)
         self.scheduler = torch.optim.lr_scheduler.StepLR(self.opt, step_size=5, gamma=0.95)

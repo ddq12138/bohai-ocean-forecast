@@ -53,15 +53,22 @@ class SpatioTemporalAttention(nn.Module):
         return channel_map * spatial_map
 
 class aggregate_atm(nn.Module):
-    """联合时空注意力（通道+空间+时序）"""
-    def __init__(self, in_channels, reduction_channels):
+    """
+    双流注意力门控融合。
+
+    修复点（mode="fixed"）：原实现两路回连都取 `x[:, :c_in]`，导致第二路
+    x2 的更新量实际来自第一路的卷积输出，双流融合退化为单流。修正后第二路
+    取 `x[:, c_in:2*c_in]`。mode="legacy" 保留历史行为以兼容旧权重。
+    """
+
+    def __init__(self, in_channels, reduction_channels, mode="legacy"):
         super().__init__()
+        self.mode = mode
         self.atm = SpatioTemporalAttention(in_channels * 2, reduction_channels * 2)
         self.conv = nn.Conv3d(in_channels * 2, in_channels, kernel_size=1)
 
     def forward(self, x1, x2):
         c_in = x1.size(1)
-        # print("input size:", x1.size(), x2.size())
         max_1 = torch.abs(x1).max()
         max_2 = torch.abs(x2).max()
         x1_0 = x1
@@ -71,22 +78,25 @@ class aggregate_atm(nn.Module):
         x = torch.cat((x1, x2), 1)
         x = self.conv(x + self.atm(x) * x)
         x1_g = x[:, :c_in] / 2 * max_1
-        x2_g = x[:, :c_in] / 2 * max_2
+        if self.mode == "fixed":
+            x2_g = x[:, c_in:2 * c_in] / 2 * max_2
+        else:
+            x2_g = x[:, :c_in] / 2 * max_2
         x1 = (x1_0 + x1_g) / 2
         x2 = (x2_0 + x2_g) / 2
-        # print("output size:", x1.size(), x2.size())
         return x1, x2
 
 class aggregate_3atm(nn.Module):
-    """联合时空注意力（通道+空间+时序）"""
-    def __init__(self, in_channels, reduction_channels):
+    """三流注意力门控融合（当前未被 STF_DFN 使用，保留以便实验）。"""
+
+    def __init__(self, in_channels, reduction_channels, mode="legacy"):
         super().__init__()
+        self.mode = mode
         self.atm = SpatioTemporalAttention(in_channels * 3, reduction_channels * 3)
         self.conv = nn.Conv3d(in_channels * 3, in_channels, kernel_size=1)
 
     def forward(self, x1, x2, x3):
         c_in = x1.size(1)
-        # print("input size:", x1.size(), x2.size())
         max_1 = torch.abs(x1).max()
         max_2 = torch.abs(x2).max()
         max_3 = torch.abs(x3).max()
@@ -99,12 +109,15 @@ class aggregate_3atm(nn.Module):
         x = torch.cat((x1, x2, x3), 1)
         x = self.conv(x + self.atm(x) * x)
         x1_g = x[:, :c_in] / 2 * max_1
-        x2_g = x[:, :c_in] / 2 * max_2
-        x3_g = x[:, :c_in] / 2 * max_3
+        if self.mode == "fixed":
+            x2_g = x[:, c_in:2 * c_in] / 2 * max_2
+            x3_g = x[:, 2 * c_in:3 * c_in] / 2 * max_3
+        else:
+            x2_g = x[:, :c_in] / 2 * max_2
+            x3_g = x[:, :c_in] / 2 * max_3
         x1 = (x1_0 + x1_g) / 2
         x2 = (x2_0 + x2_g) / 2
         x3 = (x3_0 + x3_g) / 2
-        # print("output size:", x1.size(), x2.size())
         return x1, x2, x3
 
 
@@ -263,26 +276,55 @@ class TransformerBlock(nn.Module):
 
 
 class Transformer(nn.Module):
-    def __init__(self, input_dim, d_model, num_heads, num_layers, d_ff, dropout=0):
+    """
+    时序建模骨干。use_pos_encoding=True 时加入正弦位置编码（无参数，
+    不改变 state_dict，历史权重仍可加载）。
+    """
+
+    def __init__(self, input_dim, d_model, num_heads, num_layers, d_ff,
+                 dropout=0, use_pos_encoding=False):
         super(Transformer, self).__init__()
         self.input_dim = input_dim
+        self.d_model = d_model
+        self.use_pos_encoding = use_pos_encoding
         self.layers = nn.ModuleList(
             [TransformerBlock(d_model, num_heads, d_ff, dropout) for _ in range(num_layers)]
         )
         self.dropout = nn.Dropout(dropout)
 
+    @staticmethod
+    def _sinusoidal_encoding(seq_len, d_model, device, dtype):
+        pe = torch.zeros(seq_len, d_model, device=device, dtype=dtype)
+        position = torch.arange(0, seq_len, dtype=dtype, device=device).unsqueeze(1)
+        div_term = torch.exp(
+            torch.arange(0, d_model, 2, dtype=dtype, device=device)
+            * (-math.log(10000.0) / d_model)
+        )
+        pe[:, 0::2] = torch.sin(position * div_term)
+        if d_model % 2 == 0:
+            pe[:, 1::2] = torch.cos(position * div_term)
+        else:
+            pe[:, 1::2] = torch.cos(position * div_term[:-1])
+        return pe.unsqueeze(0)
+
     def forward(self, x, mask=None):
+        if self.use_pos_encoding:
+            x = x + self._sinusoidal_encoding(x.size(1), x.size(2), x.device, x.dtype)
         for layer in self.layers:
             x = layer(x, mask)
-        x = x.view(-1, self.input_dim * 16)
+        x = x.view(-1, self.input_dim * self.d_model)
         return x
 
 
 class STF_DFN(nn.Module):
-    def __init__(self, region):
+    def __init__(self, region, mode="legacy", device=None):
         super(STF_DFN, self).__init__()
 
         self.region = region
+        if mode not in ("legacy", "fixed"):
+            raise ValueError(f"未知的模式: {mode!r}（应为 'legacy' 或 'fixed'）")
+        self.mode = mode
+        self.device_ = torch.device(device) if device is not None else None
 
         self.Encoder1 = nn.Sequential(
             nn.Conv3d(in_channels=1, out_channels=3, kernel_size=(2, 2, 2), stride=(1, 1, 1), padding=(0, 0, 0)),
@@ -426,9 +468,9 @@ class STF_DFN(nn.Module):
             nn.ReLU(True),
         )
 
-        self.transformer_c = Transformer(24, 16, 2, 6, 40)
-        self.transformer_o = Transformer(24, 16, 2, 6, 40)
-        self.transformer_p = Transformer(24, 16, 2, 6, 40)
+        self.transformer_c = Transformer(24, 16, 2, 6, 40, use_pos_encoding=self.mode == "fixed")
+        self.transformer_o = Transformer(24, 16, 2, 6, 40, use_pos_encoding=self.mode == "fixed")
+        self.transformer_p = Transformer(24, 16, 2, 6, 40, use_pos_encoding=self.mode == "fixed")
 
         self.linear_c = nn.Sequential(
             nn.Linear(384, 350),
@@ -461,26 +503,43 @@ class STF_DFN(nn.Module):
             nn.Linear(50, 7),
         )
 
-        self.example = torch.randn(1, 1, 1, 8, 8)
+        # 辅助张量改用「非持久化 buffer」：不写入 state_dict（历史权重仍可加载），
+        # 但会随 model.to(device) 一起迁移，CPU/GPU 通用。
+        self.register_buffer("example", torch.zeros(1, 1, 1, 8, 8), persistent=False)
 
-        self.average_array_chl = torch.FloatTensor(
-            np.load(
-                rf'processed_data/chl/step5_sliced/mean/{region}.npy')).cuda()
-        self.average_array_o2 = torch.FloatTensor(
-            np.load(
-                rf'processed_data/o2/step5_sliced/mean/{region}.npy')).cuda()
-        self.average_array_nppv = torch.FloatTensor(
-            np.load(
-                rf'processed_data/nppv/step5_sliced/mean/{region}.npy')).cuda()
+        self.register_buffer(
+            "average_array_chl",
+            torch.as_tensor(
+                np.load(rf'processed_data/chl/step5_sliced/mean/{region}.npy'),
+                dtype=torch.float32,
+            ),
+            persistent=False,
+        )
+        self.register_buffer(
+            "average_array_o2",
+            torch.as_tensor(
+                np.load(rf'processed_data/o2/step5_sliced/mean/{region}.npy'),
+                dtype=torch.float32,
+            ),
+            persistent=False,
+        )
+        self.register_buffer(
+            "average_array_nppv",
+            torch.as_tensor(
+                np.load(rf'processed_data/nppv/step5_sliced/mean/{region}.npy'),
+                dtype=torch.float32,
+            ),
+            persistent=False,
+        )
 
         land_mask = np.load(rf'land_mask/step5_sliced/{region}.npy')
-        land_mask_tensor = torch.FloatTensor(land_mask).cuda()
+        land_mask_tensor = torch.as_tensor(land_mask, dtype=torch.float32)
         land_mask_tensor = land_mask_tensor.unsqueeze(dim=0).unsqueeze(dim=0)
-        self.land_mask_tensor = land_mask_tensor
+        self.register_buffer("land_mask_tensor", land_mask_tensor, persistent=False)
         
-        self.ag_atm1 = aggregate_atm(3, 1)
-        self.ag_atm2 = aggregate_atm(6, 2)
-        self.ag_atm3 = aggregate_atm(9, 3)
+        self.ag_atm1 = aggregate_atm(3, 1, mode=self.mode)
+        self.ag_atm2 = aggregate_atm(6, 2, mode=self.mode)
+        self.ag_atm3 = aggregate_atm(9, 3, mode=self.mode)
         # self.ag_3atm1 = aggregate_3atm(3, 1)
         # self.ag_3atm2 = aggregate_3atm(6, 2)
         # self.ag_3atm3 = aggregate_3atm(9, 3)
@@ -497,6 +556,21 @@ class STF_DFN(nn.Module):
         self.p1 = nn.Parameter(torch.tensor(0.3))  # 初始化为0.3
         self.p2 = nn.Parameter(torch.tensor(0.3))  # 初始化为0.3
         self.p3 = nn.Parameter(torch.tensor(0.4))  # 初始化为0.4
+
+    def _post_transformer(self, x):
+        """legacy：保留历史 ReLU；fixed：直接输出。"""
+        return torch.relu(x) if self.mode == "legacy" else x
+
+    def _head(self, head, x):
+        """legacy：8 层线性直接串联；fixed：层间插入 GELU（参数形状不变）。"""
+        if self.mode == "legacy":
+            return head(x)
+        last = len(head) - 1
+        for i, layer in enumerate(head):
+            x = layer(x)
+            if i < last:
+                x = torch.nn.functional.gelu(x)
+        return x
 
     def forward(self, f1, f2, f3):
 
@@ -540,7 +614,7 @@ class STF_DFN(nn.Module):
         x_add_c = w_c[0] * x1_1_c + w_c[1] * x1_2_c + w_c[2] * x1_3_c
         x_add_c = x_add_c.squeeze().unsqueeze(0)
         x_trans_c = self.transformer_c(x_add_c) # 64*384
-        x_trans_c = torch.relu(x_trans_c)
+        x_trans_c = self._post_transformer(x_trans_c)
 
         # O2
         x2_1_o = self.Encoder7(x2_1)
@@ -550,7 +624,7 @@ class STF_DFN(nn.Module):
         x_add_o = w_o[0] * x2_1_o + w_o[1] * x2_2_o + w_o[2] * x2_3_o
         x_add_o = x_add_o.squeeze().unsqueeze(0)
         x_trans_o = self.transformer_o(x_add_o)  # 64*384
-        x_trans_o = torch.relu(x_trans_o)
+        x_trans_o = self._post_transformer(x_trans_o)
 
         # NPPV
         x3_1_p = self.Encoder10(x3_1)
@@ -560,12 +634,12 @@ class STF_DFN(nn.Module):
         x_add_p = w_p[0] * x3_1_p + w_p[1] * x3_2_p + w_p[2] * x3_3_p
         x_add_p = x_add_p.squeeze().unsqueeze(0)
         x_trans_p = self.transformer_p(x_add_p)  # 64*384
-        x_trans_p = torch.relu(x_trans_p)
+        x_trans_p = self._post_transformer(x_trans_p)
 
         # MLP
-        xc = self.linear_c(x_trans_c)  # 64*7
-        xo = self.linear_o(x_trans_o)  # 64*7
-        xp = self.linear_p(x_trans_p)  # 64*7
+        xc = self._head(self.linear_c, x_trans_c)  # 64*7
+        xo = self._head(self.linear_o, x_trans_o)  # 64*7
+        xp = self._head(self.linear_p, x_trans_p)  # 64*7
 
         list1 = []
         for i in range(xc.shape[1]):
@@ -598,9 +672,20 @@ class STF_DFN(nn.Module):
 
 
 class Model_COP(nn.Module):
-    def __init__(self, region):
+    """
+    COP 预报模型（叶绿素 / 溶解氧 / 初级生产力）。
+
+    参数:
+    region : 区域编号，如 "4_4"
+    mode   : "legacy"（默认，兼容历史权重）或 "fixed"（修复版前向）
+    device : None / "cpu" / "cuda" / torch.device；不再硬编码 .cuda()
+    """
+
+    def __init__(self, region, mode="legacy", device=None):
         super(Model_COP, self).__init__()
-        self.model = STF_DFN(region).cuda()
+        self.model = STF_DFN(region, mode=mode, device=device)
+        if device is not None:
+            self.to(torch.device(device))
 
     def forward(self, x1, x2, x3):
         xc, xo, xp = self.model(x1, x2, x3)

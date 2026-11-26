@@ -74,133 +74,159 @@ class TransformerBlock(nn.Module):
 
 
 class Transformer(nn.Module):
-    def __init__(self, input_dim, d_model, num_heads, num_layers, d_ff, dropout=0.0):
+    """
+    时序建模骨干：num_layers 个 TransformerBlock + 展平。
+
+    use_pos_encoding=True 时加入正弦位置编码（无参数，不改变 state_dict，
+    因此仍可加载历史权重）。原实现缺少位置编码，24/48 个 token 的先后
+    顺序信息完全丢失。
+    """
+
+    def __init__(self, input_dim, d_model, num_heads, num_layers, d_ff,
+                 dropout=0.0, use_pos_encoding=False):
         super(Transformer, self).__init__()
         self.input_dim = input_dim
+        self.d_model = d_model
+        self.use_pos_encoding = use_pos_encoding
         self.layers = nn.ModuleList(
             [TransformerBlock(d_model, num_heads, d_ff, dropout) for _ in range(num_layers)]
         )
         self.dropout = nn.Dropout(dropout)
 
+    @staticmethod
+    def _sinusoidal_encoding(seq_len, d_model, device, dtype):
+        """标准正弦位置编码，形状 (1, seq_len, d_model)，不含可学习参数。"""
+        pe = torch.zeros(seq_len, d_model, device=device, dtype=dtype)
+        position = torch.arange(0, seq_len, dtype=dtype, device=device).unsqueeze(1)
+        div_term = torch.exp(
+            torch.arange(0, d_model, 2, dtype=dtype, device=device)
+            * (-math.log(10000.0) / d_model)
+        )
+        pe[:, 0::2] = torch.sin(position * div_term)
+        if d_model % 2 == 0:
+            pe[:, 1::2] = torch.cos(position * div_term)
+        else:
+            pe[:, 1::2] = torch.cos(position * div_term[:-1])
+        return pe.unsqueeze(0)
+
     def forward(self, x, mask=None):
+        if self.use_pos_encoding:
+            x = x + self._sinusoidal_encoding(x.size(1), x.size(2), x.device, x.dtype)
         for layer in self.layers:
             x = layer(x, mask)
-        x = x.view(-1, self.input_dim * 16)
+        x = x.view(-1, self.input_dim * self.d_model)
         return x
 
 
 def calculate_trend_factors(tensor):
     """
-    计算给定张量的趋势因子。
+    计算给定张量的趋势因子（衡量时间序列的加权走向）。
+
+    原实现的问题：硬编码 steps=20（要求 T=21）、硬编码 `.cuda()`、
+    用 Python for 循环逐列赋值。这里改为向量化实现，步长由输入实际
+    时间维推导，设备跟随输入张量，数值结果与历史版本一致。
 
     参数:
-    tensor (torch.Tensor): 形状为 (64, 21, 8, 8) 的张量
+    tensor (torch.Tensor): 形状为 (B, T, H, W) 的张量
 
     返回:
-    torch.Tensor: 形状为 (64,) 的趋势因子
+    torch.Tensor: 形状为 (B,) 的趋势因子
     """
-    # 确保 tensor 是一个 PyTorch 张量
     if not isinstance(tensor, torch.Tensor):
         raise TypeError("Expected input to be a PyTorch tensor.")
+    if tensor.dim() != 4:
+        raise ValueError(f"期望 4 维张量 (B,T,H,W)，实际 {tuple(tensor.shape)}")
 
-    # 计算每个 8x8 区域的均值，结果是形状为 (64, 21)
-    means = tensor.mean(dim=(2, 3))
+    means = tensor.mean(dim=(2, 3))                  # (B, T)
+    diffs = means[:, 1:] - means[:, :-1]             # (B, T-1)
 
-    # 计算相邻均值的差值，结果是形状为 (64, 20)
-    diffs = means[:, 1:] - means[:, :-1]
+    steps = diffs.shape[1]
+    if steps == 0:
+        return torch.zeros(tensor.size(0), device=tensor.device, dtype=diffs.dtype)
 
-    # 生成递减的 A(i)，从 A(1) 到 A(20)
-    A = torch.exp(torch.linspace(0, -5, steps=20)).cuda()  # 从 A(1) 到 A(20)
-
-    # 初始化系数矩阵
-    coefficients = torch.zeros_like(diffs).cuda()
-
-    # 计算系数，使用 A(i) 或 -A(i) 基于差值的正负
-    for i in range(20):
-        coefficients[:, i] = torch.where(diffs[:, i] > 0, A[i], -A[i])
-
-    # 计算趋势因子（对系数求和，结果是形状为 (64,)）
-    trend_factors = torch.sum(coefficients, dim=1)
-
-    return trend_factors
+    # 递减权重 A(1)…A(T-1)：exp(0) → exp(-5)
+    weights = torch.exp(
+        torch.linspace(0, -5, steps=steps, device=tensor.device, dtype=diffs.dtype)
+    )
+    coefficients = torch.where(diffs > 0, weights.unsqueeze(0), -weights.unsqueeze(0))
+    return coefficients.sum(dim=1)
 
 
-def normalize_tensor(tensor, trend_factors):
+# 特征归一化使用的数据集下界/上界。
+# 注意：原实现把常量写成了 min_val=4.11, max_val=-5.87，导致 min > max，
+# 分母为负、归一化结果符号被翻转；这里按物理量程正确排序为 lo < hi。
+FEATURE_LO = -5.87
+FEATURE_HI = 4.11
+
+
+def normalize_tensor(tensor, trend_factors, mode="legacy"):
     """
     根据趋势因子对五维张量进行归一化。
 
     参数:
-    tensor (torch.Tensor): 形状为 (64, C, D, H, W) 的五维张量
-    trend_factors (torch.Tensor): 形状为 (64,) 的趋势因子
+    tensor (torch.Tensor): 形状为 (B, C, D, H, W) 的五维张量
+    trend_factors (torch.Tensor): 形状为 (B,) 的趋势因子
+    mode (str):
+        "legacy" —— 保持历史行为（min/max 写反、两个分支在数学上完全等价）。
+                    仅在加载历史训练权重时使用，保证推理数值与训练期一致。
+        "fixed"  —— 修正版：常量按 lo<hi 正确排序，两个分支真正不同：
+                    trend > 0  → 映射到 [0, 1]
+                    trend <= 0 → 映射到 [-1, 0]
 
     返回:
     torch.Tensor: 归一化后的五维张量
     """
-    # 确保趋势因子的维度与张量的批次维度匹配
-    assert tensor.size(0) == trend_factors.size(0), "趋势因子的维度与张量的批次维度不匹配"
+    if tensor.size(0) != trend_factors.size(0):
+        raise ValueError(
+            f"趋势因子维度 {trend_factors.size(0)} 与张量批次维 {tensor.size(0)} 不匹配"
+        )
 
-    # 创建一个输出张量
-    normalized_tensor = torch.empty_like(tensor).cuda()
+    if mode == "legacy":
+        # 与历史实现逐元素等价：(x - 4.11) / (-5.87 - 4.11)
+        return (tensor - 4.11) / (-5.87 - 4.11)
 
-    # 对每个样本进行归一化处理
-    for i in range(tensor.size(0)):
-        # 获取当前样本的张量
-        sample_tensor = tensor[i]
+    if mode != "fixed":
+        raise ValueError(f"未知的归一化模式: {mode!r}（应为 'legacy' 或 'fixed'）")
 
-        # 计算当前样本的最小值和最大值
-        # min_val = sample_tensor.min()
-        # max_val = sample_tensor.max()
-        min_val = torch.tensor(4.11)
-        max_val = torch.tensor(-5.87)
-
-        # 根据趋势因子的值选择归一化方法
-        if trend_factors[i] > 0:
-            # 0-1 归一化
-            normalized_tensor[i] = (sample_tensor - min_val) / (max_val - min_val)
-        else:
-            # -1-0 归一化
-            normalized_tensor[i] = ((sample_tensor - min_val) / (max_val - min_val))
-
-    return normalized_tensor
+    span = FEATURE_HI - FEATURE_LO
+    unit = (tensor - FEATURE_LO) / span                      # → [0, 1]
+    neg = unit - 1.0                                          # → [-1, 0]
+    trend = trend_factors.view(-1, *([1] * (tensor.dim() - 1)))
+    return torch.where(trend > 0, unit, neg)
 
 
 
 
 def modify_tensor(A, B):
-    # A和B必须是相同维度的五维张量
-    A_pos = A > 0
-    A_neg = A < 0
-    A_zero = A == 0  # 新增：A中元素为0的条件
-    B_pos = B > 0
-    B_neg = B < 0
+    """
+    用门控量 A 去调制特征 B（温盐交叉项对特征的加权）。
 
-    # 创建一个与 B 形状相同的新张量 C
-    C = B.clone().cuda()  # 注意检查是否为clone
+    原实现用 5 组布尔掩码逐分支赋值，且硬编码 `.cuda()`。化简后发现
+    结果只取决于 B 的符号（A 的符号分支是死代码）：
 
-    # 处理A > 0, B > 0
-    C[A_pos & B_pos] = B[A_pos & B_pos] * (1 + A[A_pos & B_pos])
+        B > 0 ：C = B · (1 + A)
+        B < 0 ：C = B · (1 − A)
+        A = 0 ：C = B
 
-    # 处理A > 0, B < 0
-    C[A_pos & B_neg] = B[A_pos & B_neg] * (1 - A[A_pos & B_neg])
-
-    # 处理A < 0, B > 0
-    C[A_neg & B_pos] = B[A_neg & B_pos] * (1 + A[A_neg & B_pos])
-
-    # 处理A < 0, B < 0
-    C[A_neg & B_neg] = B[A_neg & B_neg] * (1 - A[A_neg & B_neg])
-
-    # 处理A == 0的情况，C元素直接等于B元素
-    C[A_zero] = B[A_zero]
-
-    return C
+    这里用等价的单行向量化实现，输出与历史版本逐元素相同，
+    但不再绑定 CUDA，也不再产生 5 份中间布尔张量。
+    """
+    sign = torch.where(B > 0, 1.0, -1.0)
+    return torch.where(A == 0, B, B * (1.0 + A * sign))
 
 
 
 class STF_DFN(nn.Module):
-    def __init__(self, region):
+    def __init__(self, region, mode="legacy", device=None):
         super(STF_DFN, self).__init__()
 
         self.region = region
+        if mode not in ("legacy", "fixed"):
+            raise ValueError(f"未知的模式: {mode!r}（应为 'legacy' 或 'fixed'）")
+        # legacy：与历史训练权重完全兼容的前向语义
+        # fixed ：修复版前向（激活输出头、去掉 Transformer 后的 ReLU、加位置编码）
+        self.mode = mode
+        self.device_ = torch.device(device) if device is not None else None
 
         # M1
         self.m1Encoder1 = nn.Sequential(
@@ -378,9 +404,9 @@ class STF_DFN(nn.Module):
             # 24*16*1*1
             nn.ReLU(True),
         )
-        self.transformer_d = Transformer(24, 16, 2, 6, 40)
-        self.transformer_t = Transformer(48, 16, 2, 6, 40)
-        self.transformer_s = Transformer(48, 16, 2, 6, 40)
+        self.transformer_d = Transformer(24, 16, 2, 6, 40, use_pos_encoding=self.mode == "fixed")
+        self.transformer_t = Transformer(48, 16, 2, 6, 40, use_pos_encoding=self.mode == "fixed")
+        self.transformer_s = Transformer(48, 16, 2, 6, 40, use_pos_encoding=self.mode == "fixed")
 
         self.linear_d = nn.Sequential(
             nn.Linear(384, 350),
@@ -413,17 +439,35 @@ class STF_DFN(nn.Module):
             nn.Linear(12, 7),
         )
 
-        self.example = torch.randn(1, 1, 1, 8, 8)
+        # 均值场/掩膜等辅助张量改用「非持久化 buffer」：
+        #   - persistent=False → 不写入 state_dict，历史权重仍可正常加载；
+        #   - 注册为 buffer → 会随 model.to(device) 一起迁移，CPU/GPU 都可用。
+        self.register_buffer("example", torch.zeros(1, 1, 1, 8, 8), persistent=False)
 
-        self.average_array_ssd = torch.FloatTensor(
-            np.load(
-                f'processed_data/dos/step5_sliced/mean/{region}.npy')).cuda()
-        self.average_array_sst = torch.FloatTensor(
-            np.load(
-                f'processed_data/analysed_sst/step5_sliced/mean/{region}.npy')).cuda()
-        self.average_array_sss = torch.FloatTensor(
-            np.load(
-                f'processed_data/sos/step5_sliced/mean/{region}.npy')).cuda()
+        self.register_buffer(
+            "average_array_ssd",
+            torch.as_tensor(
+                np.load(f'processed_data/dos/step5_sliced/mean/{region}.npy'),
+                dtype=torch.float32,
+            ),
+            persistent=False,
+        )
+        self.register_buffer(
+            "average_array_sst",
+            torch.as_tensor(
+                np.load(f'processed_data/analysed_sst/step5_sliced/mean/{region}.npy'),
+                dtype=torch.float32,
+            ),
+            persistent=False,
+        )
+        self.register_buffer(
+            "average_array_sss",
+            torch.as_tensor(
+                np.load(f'processed_data/sos/step5_sliced/mean/{region}.npy'),
+                dtype=torch.float32,
+            ),
+            persistent=False,
+        )
 
         self.density_file = f'TXT_DTS/ssd_BOHAI_turned_det_min_sliced_8/{region}_SSD_A.txt'
         self.salinity_file = f'TXT_DTS/sss_BOHAI_turned_det_min_sliced_8/{region}_SSS_A.txt'
@@ -445,10 +489,41 @@ class STF_DFN(nn.Module):
         self.c = c
 
         land_mask = np.load(rf'land_mask/step5_sliced/{region}.npy')
-        land_mask_tensor = torch.FloatTensor(land_mask).cuda()
+        land_mask_tensor = torch.as_tensor(land_mask, dtype=torch.float32)
         land_mask_tensor = land_mask_tensor.unsqueeze(dim=0).unsqueeze(dim=0)
-        self.land_mask_tensor = land_mask_tensor
+        self.register_buffer("land_mask_tensor", land_mask_tensor, persistent=False)
 
+
+    def _cross_term(self, x_temp, x_salt, tf_temp, tf_salt):
+        """
+        温盐交叉门控项 (S·|T| − T·|S|) / (|T|² + |S|²)。
+
+        原实现分母没有 epsilon，当 T = S = 0 时会产生 NaN 并污染整条
+        特征链（交叉项进入 cat 后会毒化后续所有层）。这里加 1e-8。
+        """
+        t_d = normalize_tensor(x_temp, tf_temp, mode=self.mode)
+        s_d = normalize_tensor(x_salt, tf_salt, mode=self.mode)
+        denom = torch.abs(t_d) ** 2 + torch.abs(s_d) ** 2 + 1e-8
+        return (s_d * torch.abs(t_d) - t_d * torch.abs(s_d)) / denom
+
+    def _post_transformer(self, x):
+        """legacy：保留历史 ReLU；fixed：直接输出（ReLU 会丢弃一半零中心特征）。"""
+        return torch.relu(x) if self.mode == "legacy" else x
+
+    def _head(self, head, x):
+        """
+        回归头。legacy：8 层线性直接串联（数学上等价单层线性，历史权重即按此训练）。
+        fixed：层间插入 GELU，使参数真正获得非线性表达能力。
+        两种模式参数形状完全一致，state_dict 可互相加载。
+        """
+        if self.mode == "legacy":
+            return head(x)
+        last = len(head) - 1
+        for i, layer in enumerate(head):
+            x = layer(x)
+            if i < last:
+                x = torch.nn.functional.gelu(x)
+        return x
 
     def forward(self, f1m1, f1m2, f1m3, f2, f3):
 
@@ -472,9 +547,7 @@ class STF_DFN(nn.Module):
 
         xf_1 = self.a * x3_1 + self.b * x2_1 + self.c
 
-        x2_1_d = normalize_tensor(x2_1, trend_factors_sst)
-        x3_1_d = normalize_tensor(x3_1, trend_factors_sss)
-        xf_1_bn = (x3_1_d * torch.abs(x2_1_d) - x2_1_d * torch.abs(x3_1_d)) / (torch.abs(x2_1_d) ** 2 + torch.abs(x3_1_d) ** 2)
+        xf_1_bn = self._cross_term(x2_1, x3_1, trend_factors_sst, trend_factors_sss)
         x_cat_1 = torch.cat((modify_tensor(xf_1_bn, x1_1), modify_tensor(xf_1_bn, xf_1)), dim=1)
         x_cat_1 = self.Encoder4(x_cat_1)  # 64*24*16*1*1
 
@@ -489,10 +562,7 @@ class STF_DFN(nn.Module):
 
         xf_2 = self.a * x3_2 + self.b * x2_2 + self.c
 
-        x2_2_d = normalize_tensor(x2_2, trend_factors_sst)
-        x3_2_d = normalize_tensor(x3_2, trend_factors_sss)
-
-        xf_2_bn = (x3_2_d * torch.abs(x2_2_d) - x2_2_d * torch.abs(x3_2_d)) / (torch.abs(x2_2_d) ** 2 + torch.abs(x3_2_d) ** 2)
+        xf_2_bn = self._cross_term(x2_2, x3_2, trend_factors_sst, trend_factors_sss)
 
         x_cat_2 = torch.cat((modify_tensor(xf_2_bn, x1_2), modify_tensor(xf_2_bn, xf_2)), dim=1)
         x_cat_2 = self.Encoder5(x_cat_2)  # 64*24*16*1*1
@@ -508,10 +578,7 @@ class STF_DFN(nn.Module):
 
         xf_3 = self.a * x3_3 + self.b * x2_3 + self.c
 
-        x2_3_d = normalize_tensor(x2_3, trend_factors_sst)
-        x3_3_d = normalize_tensor(x3_3, trend_factors_sss)
-
-        xf_3_bn = (x3_3_d * torch.abs(x2_3_d) - x2_3_d * torch.abs(x3_3_d)) / (torch.abs(x2_3_d) ** 2 + torch.abs(x3_3_d) ** 2)
+        xf_3_bn = self._cross_term(x2_3, x3_3, trend_factors_sst, trend_factors_sss)
 
         x_cat_3 = torch.cat((modify_tensor(xf_3_bn, x1_3), modify_tensor(xf_3_bn, xf_3)), dim=1)
         x_cat_3 = self.Encoder6(x_cat_3)  # 64*24*16*1*1
@@ -519,7 +586,7 @@ class STF_DFN(nn.Module):
         x_add_d = (x_cat_1 + x_cat_2 + x_cat_3) / 3
         x_add_d = x_add_d.squeeze().unsqueeze(0)
         x_trans_d = self.transformer_d(x_add_d) # 64*384
-        x_trans_d = torch.relu(x_trans_d)
+        x_trans_d = self._post_transformer(x_trans_d)
 
 
         # SST
@@ -542,13 +609,13 @@ class STF_DFN(nn.Module):
         x_add_s = torch.cat((x_add_s1, x_add_s2), dim=1)  # 64*48*16
 
         x_trans_t = self.transformer_t(x_add_t) # 64*768
-        x_trans_t = torch.relu(x_trans_t)
+        x_trans_t = self._post_transformer(x_trans_t)
         x_trans_s = self.transformer_s(x_add_s) # 64*768
-        x_trans_s = torch.relu(x_trans_s)
+        x_trans_s = self._post_transformer(x_trans_s)
 
-        xd = self.linear_d(x_trans_d)  # 64*7
-        xt = self.linear_t(x_trans_t)  # 64*7
-        xs = self.linear_s(x_trans_s)  # 64*7
+        xd = self._head(self.linear_d, x_trans_d)  # 64*7
+        xt = self._head(self.linear_t, x_trans_t)  # 64*7
+        xs = self._head(self.linear_s, x_trans_s)  # 64*7
 
         list1 = []
         for i in range(xd.shape[1]):
@@ -581,9 +648,21 @@ class STF_DFN(nn.Module):
 
 
 class Model_DTS(nn.Module):
-    def __init__(self, region):
+    """
+    DTS 预报模型（海表密度 / 温度 / 盐度）。
+
+    参数:
+    region : 区域编号，如 "4_4"
+    mode   : "legacy"（默认，兼容历史训练权重）或 "fixed"（修复版前向）
+    device : None / "cpu" / "cuda" / torch.device。None 表示不主动迁移，
+             由调用方决定；不再像原实现那样在构造函数里硬编码 .cuda()。
+    """
+
+    def __init__(self, region, mode="legacy", device=None):
         super(Model_DTS, self).__init__()
-        self.model = STF_DFN(region).cuda()
+        self.model = STF_DFN(region, mode=mode, device=device)
+        if device is not None:
+            self.to(torch.device(device))
 
     def forward(self, x1_1, x1_2, x1_3, x2, x3):
         xd, xt, xs = self.model(x1_1, x1_2, x1_3, x2, x3)

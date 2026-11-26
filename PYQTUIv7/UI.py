@@ -18,6 +18,38 @@ import xlsxwriter
 matplotlib.use('Agg')
 
 
+# ---------------------------------------------------------------------------
+# 路径与设备工具
+# ---------------------------------------------------------------------------
+# 原实现把数据目录写死成 'RecordData/LandMaskData' 等，但实际文件位于工程根目录
+# 的 LandMaskData/、SSDAverageData/，导致 initModels() 必然 FileNotFoundError。
+# 这里按候选顺序解析，兼容两种布局。
+_DATA_DIR_CANDIDATES = {
+    'land_mask': ('RecordData/LandMaskData', 'LandMaskData'),
+    'ssd_average': ('RecordData/SSDAverageData', 'SSDAverageData'),
+    'trained_model': ('TrainedModel', 'RecordData/TrainedModel'),
+    'preandloss': ('PreandLoss', 'RecordData/PreandLoss'),
+    'region_png': ('RecordData/RegionDivision.png', 'RegionDivision.png'),
+    'fit_record': ('FitRecord.txt', 'RecordData/FitRecord.txt'),
+}
+
+
+def resolve_data_path(key):
+    """按候选列表返回第一个存在的路径；都不存在时返回首选路径（便于报错定位）。"""
+    candidates = _DATA_DIR_CANDIDATES.get(key, (key,))
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return candidates[0]
+
+
+def get_device():
+    """优先 CUDA，无 GPU 时退回 CPU（原实现硬编码 .cuda()，无卡机器直接崩）。"""
+    import torch as _torch
+
+    return _torch.device('cuda' if _torch.cuda.is_available() else 'cpu')
+
+
 class NcDataProcess(QThread):
     User_dataProcess_signal = pyqtSignal(str, str, str, dict)
 
@@ -113,10 +145,10 @@ class Network(QThread):  # 网络运行线程
             _, row, col = RegionModel.split('_')
             print(f'Network running for Target Region:{row}_{col},please waiting...')
             landnum = 64 - self.OceanNum[f'{row}_{col}']
-            MAEfloderOrigin = os.path.join('PreandLoss', f'loss_MAE_{row}_{col}')
-            RMSEfloderOrigin = os.path.join('PreandLoss', f'loss_RMSE_{row}_{col}')
-            MREfloderOrigin = os.path.join('PreandLoss', f'loss_MRE_{row}_{col}')
-            PREfloderOrigin = os.path.join('PreandLoss', f'pre_val_avg_{row}_{col}')
+            MAEfloderOrigin = os.path.join(resolve_data_path('preandloss'), f'loss_MAE_{row}_{col}')
+            RMSEfloderOrigin = os.path.join(resolve_data_path('preandloss'), f'loss_RMSE_{row}_{col}')
+            MREfloderOrigin = os.path.join(resolve_data_path('preandloss'), f'loss_MRE_{row}_{col}')
+            PREfloderOrigin = os.path.join(resolve_data_path('preandloss'), f'pre_val_avg_{row}_{col}')
             MAE = []
             MRE = []
             PRE = []
@@ -184,11 +216,11 @@ class Network(QThread):  # 网络运行线程
                     SSS.append(
                         np.expand_dims(np.load(os.path.join(SSSfolder + '_' + PredictSign, f'{row}_{col}', file_name)),
                                        axis=0))
-            VMDmode1 = torch.FloatTensor(np.concatenate(VMDmode1)).unsqueeze(dim=0).cuda()
-            VMDmode2 = torch.FloatTensor(np.concatenate(VMDmode2)).unsqueeze(dim=0).cuda()
-            VMDmode3 = torch.FloatTensor(np.concatenate(VMDmode3)).unsqueeze(dim=0).cuda()
-            SST = torch.FloatTensor(np.concatenate(SST)).unsqueeze(dim=0).cuda()
-            SSS = torch.FloatTensor(np.concatenate(SSS)).unsqueeze(dim=0).cuda()
+            VMDmode1 = torch.FloatTensor(np.concatenate(VMDmode1)).unsqueeze(dim=0).to(get_device())
+            VMDmode2 = torch.FloatTensor(np.concatenate(VMDmode2)).unsqueeze(dim=0).to(get_device())
+            VMDmode3 = torch.FloatTensor(np.concatenate(VMDmode3)).unsqueeze(dim=0).to(get_device())
+            SST = torch.FloatTensor(np.concatenate(SST)).unsqueeze(dim=0).to(get_device())
+            SSS = torch.FloatTensor(np.concatenate(SSS)).unsqueeze(dim=0).to(get_device())
             # print(SSS.shape)
             SSDtest = VMDmode1[:, :7, :, :] + VMDmode2[:, :7, :, :] + VMDmode3[:, :7, :, :]  # TODO:测试用，待删除
             y_pre = RegionModelValue(VMDmode1, VMDmode2, VMDmode3, SST, SSS)
@@ -329,16 +361,21 @@ class UI(QWidget):  # 主线程
 
     def initModels(self):
         self.ModelsDict = {}
-        self.FitTXT = read_FitTxt_files(file_path='FitRecord.txt')
-        modelfiles = glob.glob('TrainedModel/model_*_*.model')
+        self.FitTXT = read_FitTxt_files(file_path=resolve_data_path('fit_record'))
+        modelfiles = glob.glob(os.path.join(resolve_data_path('trained_model'), 'model_*_*.model'))
         modelfiles.sort()
+        if not modelfiles:
+            print(f'[错误] 未找到任何模型文件，请检查目录: {resolve_data_path("trained_model")}')
         # print(modelfiles)
         for index, model in enumerate(modelfiles):
             _, Row, ColWithDot = model.split('_')
             Col, _ = ColWithDot.split('.')
-            LandMask = torch.FloatTensor(np.load(os.path.join('RecordData/LandMaskData', f'{Row}_{Col}.npy'))).cuda()
+            LandMask = torch.FloatTensor(
+                np.load(os.path.join(resolve_data_path('land_mask'), f'{Row}_{Col}.npy'))
+            ).to(get_device())
             SSDAverage = torch.FloatTensor(
-                np.load(os.path.join('RecordData/SSDAverageData', f'{Row}_{Col}.npy'))).cuda()
+                np.load(os.path.join(resolve_data_path('ssd_average'), f'{Row}_{Col}.npy'))
+            ).to(get_device())
             a_input = self.FitTXT[f'{Row}_{Col}']['a']
             b_input = self.FitTXT[f'{Row}_{Col}']['b']
             c_input = self.FitTXT[f'{Row}_{Col}']['c']
@@ -508,7 +545,7 @@ class UI(QWidget):  # 主线程
                 axs[1, 0].axis('off')
 
                 # Regional Division
-                im3 = plt.imread('RecordData/RegionDivision.png')
+                im3 = plt.imread(resolve_data_path('region_png'))
                 axs[0, 0].imshow(im3)
                 axs[0, 0].set_title('Regional Division')
                 axs[0, 0].title.set_fontsize(16)

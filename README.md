@@ -118,12 +118,21 @@ python UI.py
 
 ```
 forecast_system/
-├── Main_test.py                     # 主窗口 4156 行：5 个 Tab + 数据下载/监测/处理
+├── Main_test.py                     # 主窗口 4156 行：5 个 Tab + 数据下载/监测/处理 + AI 面板
 ├── Main_original.py                 # 旧副本（同源）
-├── model_prediction_widget.py       # 「模型预测」Tab：全区域预报 + 可视化 + LLM 分析
+├── model_prediction_widget.py       # 「模型预测」Tab：全区域预报 + 可视化
 ├── model_prediction_widget_original.py
 ├── ocean_models_DTS.py              # DTS 模型定义（密度/温度/盐度）
 ├── ocean_models_COP.py              # COP 模型定义（叶绿素/溶解氧/初级生产力）
+├── llm/                             # ★ 大模型层（Agent + RAG + function calling）
+│   ├── config.py                    #   多服务商配置，密钥只读环境变量
+│   ├── client.py                    #   OpenAI 兼容客户端（urllib，支持流式/工具调用/重试）
+│   ├── tools.py                     #   7 个预报查询工具 + 注册表
+│   ├── rag.py                       #   TF-IDF 检索（numpy 实现，无外部依赖）
+│   ├── agent.py                     #   工具调用循环
+│   ├── prompts.py                   #   提示词模板
+│   ├── chat_widget.py               #   PyQt 聊天面板
+│   └── selftest.py                  #   27 项自测（不需要 torch/PyQt5/网络）
 ├── 数据对齐检验.py                   # 预处理链路一致性自检脚本
 ├── npy可视化.py                      # 单个 npy 场快速出图
 ├── processed_data/                  # 【数据，未入库】预处理产物
@@ -344,20 +353,85 @@ sequenceDiagram
 
 ---
 
-## 9. 大模型现象分析
+## 9. 大模型层（Agent + RAG + function calling）
 
-「模型预测」Tab 底部有一个「现象分析」区：用户输入问题 → `AnalysisThread` 把预报结果整理成统计摘要 → 调用 DeepSeek 生成中文现象解释。
+大模型不是「把数字拼进 prompt 调一次 API」，而是一个**带工具调用能力的分析助手**，代码在 [`forecast_system/llm/`](forecast_system/llm/)。
 
-数据摘要的构造（`model_prediction_widget.py:1104-1170`）：
+### 9.1 架构
 
-1. `0` 视为陆地 → NaN；
-2. 用 `valid_regions` 生成掩膜，剔除陆地；
-3. 逐日 `nanmean` 得到区域平均序列；
-4. 计算趋势与变化百分比；
-5. 拼成 prompt，`POST https://api.deepseek.com/v1/chat/completions`（`model: deepseek-chat`）。
+```
+用户提问
+  → RAG：先检索历史误差记录，作为背景注入
+  → ForecastAgent（工具调用循环，最多 5 轮）
+      ├─ 模型决定调用哪个工具（function calling）
+      ├─ ToolRegistry 本地执行 → 结果以 role=tool 回传
+      └─ 循环直到模型给出最终文本回答
+  → PyQt 面板实时展示「思考 / 工具调用 / 工具结果」
+```
 
-> **密钥管理**：早期版本把 API Key 明文硬编码在 `model_prediction_widget.py:29`。本仓库已改为从环境变量 `DEEPSEEK_API_KEY` 读取，请按 [§2.2](#22-环境变量) 设置。
-> 如果你曾用过旧版本，**请到 DeepSeek 控制台吊销旧密钥**——它已经出现在历史副本中。
+| 模块 | 职责 |
+|---|---|
+| [`config.py`](forecast_system/llm/config.py) | 多服务商配置（DeepSeek / OpenAI / Ollama / 自定义），密钥只从环境变量读取 |
+| [`client.py`](forecast_system/llm/client.py) | OpenAI 兼容客户端，纯 `urllib` 实现，支持 SSE 流式、JSON 模式、function calling、指数退避重试 |
+| [`tools.py`](forecast_system/llm/tools.py) | 7 个预报查询工具 + 注册表，异常统一转成 `{"error": ...}` 回传模型 |
+| [`rag.py`](forecast_system/llm/rag.py) | numpy 实现的 TF-IDF 检索，知识库来自项目真实记录文件 |
+| [`agent.py`](forecast_system/llm/agent.py) | 工具调用循环 + 过程事件回调 |
+| [`prompts.py`](forecast_system/llm/prompts.py) | 角色设定、上下文描述、检索结果拼接 |
+| [`chat_widget.py`](forecast_system/llm/chat_widget.py) | PyQt 停靠面板（多轮对话、一键解读、工具轨迹展示） |
+
+### 9.2 工具（function calling）
+
+模型自己决定查什么，而不是被动接收一大段数字：
+
+| 工具 | 作用 |
+|---|---|
+| `list_variables` | 列出可用变量与预报时效 |
+| `basin_series` | 全海域 7 天均值序列（看总体趋势） |
+| `region_series` | 指定区域的 7 天序列（局地下钻） |
+| `spatial_stats` | 某天的空间统计（均值/极值/标准差） |
+| `top_regions` | 定位热点 / 冷点区域 |
+| `compare_days` | 两个时效之间的空间变化 |
+| `retrieve_cases` | 检索历史误差案例（RAG） |
+
+**为什么用工具而不是把统计塞进 prompt**：6 变量 × 7 天 × 6400 格点无法直接喂给模型。工具化后 prompt 只有几百 token，模型可按需多轮下钻，且每个数字都能追溯到一次具体调用，便于核对。
+
+### 9.3 RAG：知识库来自项目自身数据
+
+知识库不是外部文档，而是项目里已有的三份真实记录：
+
+| 来源 | 内容 |
+|---|---|
+| `PYQTUIv7/EvaluationRecord.txt` | 65 个区域的测试集 MAE / RMSE / MRE |
+| `PYQTUIv7/OceanNum.txt` | 每个区域的海域像素数（判断瓦片代表性） |
+| `PYQTUIv7/FitRecord.txt` | 每个区域的状态方程系数 a / b / c |
+
+检索用 TF-IDF + 余弦相似度（numpy 实现，无外部依赖），中文按「单字 + 二元组」分词。这样模型在断言「某区域预报可信」之前，可以先检索到该区域的历史误差水平。
+
+### 9.4 自测
+
+```bash
+cd forecast_system
+python llm/selftest.py     # 27 项，不需要 torch / PyQt5 / 网络
+```
+
+覆盖：全部工具（含越界、未知工具、全陆地瓦片的容错）、真实记录文件的 RAG 检索、客户端请求构造与响应解析、agent 的多轮工具调用循环。
+
+### 9.5 配置
+
+```bash
+# DeepSeek（默认）
+export DEEPSEEK_API_KEY="sk-..."
+
+# 或切换服务商
+export LLM_PROVIDER=ollama          # 本地模型，无需密钥
+export LLM_PROVIDER=openai
+export LLM_BASE_URL=...             # 自定义 OpenAI 兼容端点
+export LLM_MODEL=...
+```
+
+> **密钥管理**：早期版本把 API Key 明文硬编码在 `model_prediction_widget.py:29`。本仓库已改为从环境变量读取，请按 [§2.2](#22-环境变量) 设置。如果你曾用过旧版本，**请到 DeepSeek 控制台吊销旧密钥**。
+
+> 旧的「现象分析」区（`AnalysisThread`）仍然保留：它做一次性摘要调用，适合快速看结论；新的 AI 面板支持多轮追问与工具下钻。两者并存。
 
 ---
 
@@ -373,7 +447,7 @@ sequenceDiagram
 | 预报控件 | `Network` 线程 | [`model_prediction_widget.py`](forecast_system/model_prediction_widget.py) 1282 行 |
 | 结果展示 | 7 个"第 N 天"页签 + 66 行指标表 | 6 变量 Tab + 7 天滑块 + cartopy 地图 |
 | 评估 | 测试集 MAE/RMSE/MRE 表 + 逐像素误差图 | 无独立评估界面 |
-| LLM 分析 | 无 | ✅ DeepSeek 现象解释 |
+| LLM 分析 | 无 | ✅ Agent + RAG + function calling（7 个工具，多轮下钻） |
 | 打包 | PyInstaller（`UI.spec`） | 无 |
 | 模型 | `CONV3D_LSTM`（`Predict.py:319-485`） | `STF_DFN` 骨架（DTS / COP 两组） |
 | 网络规模 | `Transformer(24,16,2,6,40)` | 同配置，但双组、输入通道数不同 |
@@ -405,31 +479,52 @@ sequenceDiagram
 
 ---
 
-## 12. 已知问题与技术债
+## 12. 缺陷清单与修复状态
 
-三份分析文档共记录 **93 项**问题（界面 37 项 + 模型 40 项 + 第一代 38 项）。这里只列影响面最大的几类，完整清单见 [`docs/analysis/`](docs/analysis/)。
+三份分析文档共记录 **93 项**问题（界面 37 + 模型 40 + 第一代 38）。完整清单见 [`docs/analysis/`](docs/analysis/)。下面按「已修复 / 仍存在」区分。
 
-### 🔴 阻断级
+### ✅ 本次已修复
 
-1. **第一代工程引用的目录不存在**：`RecordData/`、`TrainedModel/`、`PreandLoss/` 实测均不存在，而 `UI.py` 从这些路径读取掩膜、平均场、模型权重与损失记录。掩膜和平均场实际在顶层 `LandMaskData/`、`SSDAverageData/`。**当前状态下第一代无法直接运行推理。**
-2. **CUDA 硬编码**：两代都存在无条件 `.cuda()`（`model_prediction_widget.py:983-998`、`Predict.py:497`），且 `torch.load` 未指定 `map_location`，**无 GPU 的机器必然报错**，尽管代码里写了"使用 CPU 进行预测"的分支。
-3. **COP 模型目录在当前机器上已损坏**：见 [§13](#13-数据与运行环境说明)。
+| # | 问题 | 修复方式 |
+|---|---|---|
+| 1 | **CUDA 硬编码**（`model_prediction_widget.py`、`ocean_models_*.py`、`UI.py`、`Predict.py` 共十余处 `.cuda()`） | 统一 `resolve_device()` / `get_device()` 探测；张量与模型统一 `.to(device)`；无 GPU 自动走 CPU |
+| 2 | **`torch.load` 未指定 `map_location`** | 新增 `torch_load_safe()`：显式 `map_location` + `weights_only=False` 兼容旧格式，旧版本不支持该参数时自动回退 |
+| 3 | **预测失败被伪装成成功** | 新增 `failed_signal`，异常与「空结果」都走失败分支；`prediction_completed` 加空结果双保险 |
+| 4 | **缺失日期静默复用同一文件**（`sorted(all_files)[-1]`） | 改为显式报错并跳过该区域，记录 `failure_reason`，不再用零数组兜底 |
+| 5 | **模型组下拉框重复创建**（两个 `model_group_combo`） | 移除未连接信号的那一份 |
+| 6 | **`normalize_tensor` min/max 写反** | 常量按 `lo < hi` 正确排序；`fixed` 模式下两个分支真正不同（`[0,1]` / `[-1,0]`） |
+| 7 | **`modify_tensor` 5 组布尔掩码 + 硬编码 `.cuda()`** | 化简为等价单行向量化实现，脱离 CUDA |
+| 8 | **`calculate_trend_factors` 硬编码 `steps=20` + Python 循环** | 步长由实际时间维推导，向量化，设备跟随输入 |
+| 9 | **交叉项分母无 epsilon**（`S=T=0` 产生 NaN） | 分母加 `1e-8` |
+| 10 | **`aggregate_atm` 双流回连取错通道** | `fixed` 模式下第二路取 `x[:, c_in:2*c_in]` |
+| 11 | **输出头 8 层线性无激活** | `fixed` 模式下层间插入 GELU（参数形状不变，state_dict 仍可互换） |
+| 12 | **Transformer 缺位置编码** | 加入正弦位置编码（无参数、不改变 state_dict） |
+| 13 | **均值场/掩膜不在 `state_dict` 且不随设备迁移** | 改为 `register_buffer(..., persistent=False)`：不污染权重文件，但跟随 `.to(device)` |
+| 14 | **第一代工程路径不存在**（`RecordData/`、`TrainedModel/`、`PreandLoss/`） | 新增 `resolve_data_path()` 按候选顺序解析，兼容两种目录布局 |
+| 15 | **`Model.load_state_dict` 静默成功** | 改为 `strict=False` 并显式报告缺失/多余键，完全失配时抛错 |
 
-### 🟠 正确性
+> **向后兼容设计**：模型前向有 `legacy` / `fixed` 两种模式。
+> `legacy`（默认）与历史训练权重逐位一致，保证 `regions_models_DTS/` 里已有的 65 个 `.model` 仍可直接推理；
+> `fixed` 才启用上述模型侧修复（激活输出头、去 ReLU、位置编码、修正归一化）。
+> 由 `model_prediction_widget.MODEL_MODE` 或 `Model_DTS(region, mode=...)` 切换。
+> 这样「修 bug」和「不破坏已有权重」不再冲突。
 
-4. **预测失败被伪装成成功**：`PredictionThread` 异常时仍 `emit` 空字典，界面照样显示"全区域预测完成"。
-5. **缺失日期静默复用同一文件**：`model_prediction_widget.py:867` 用 `sorted(all_files)[-1]` 兜底，21 天输入序列可能全部是同一个文件。
-6. **第一代评估基准不一致**：预测值已加回平均场（`Predict.py:484`），却与**去均值**的模态和比较（`UI.py:193`），MAE/RMSE 必然带上系统偏差。
-7. **`normalize_tensor` 的 min/max 写反**（`ocean_models_DTS.py:153-154`，`min=4.11 > max=−5.87`），且两个分支代码完全相同。
-8. **`aggregate_atm` 双流回连取错通道**（`ocean_models_COP.py:73-74`，两路都取 `x[:, :c_in]`）。
-9. **输出头 8 层线性无激活**：数学上等价于单个线性层，却占了约 94% 的参数。
+### 🔴 仍存在（阻断级）
 
-### 🟡 部署与维护
+1. **COP 模型目录在当前机器上已损坏**（`os error 1392`）：见 [§13](#13-数据与运行环境说明)。
+2. **两个工程都没有训练脚本**：只有模型定义与推理，模型不可复现、不可调参。
 
-10. **所有关键路径相对 CWD**，换启动目录即全链路失效。
-11. **中文字段命名混乱**：`dos`（海表密度）极易被误读为溶解氧，同一物理量在目录名、注释、界面里有三种叫法。
-12. **两个工程都没有训练脚本**，模型不可复现、不可调参。
-13. **第一代打包配置未包含任何资源**：`UI.spec` 的 `datas=[]`，而运行时依赖 `.ui` / `.txt` / `.png` / 模型目录；产物 `UI` 达 3.4 GB，未做裁剪。
+### 🟠 仍存在（正确性）
+
+3. **第一代评估基准不一致**：预测值已加回平均场（`Predict.py:484`），却与**去均值**的模态和比较（`UI.py:193`），MAE/RMSE 必然带系统偏差。未修改——需要确认原始训练口径后再动。
+4. **单样本前向**：`squeeze()` 会把 batch 维压掉，`B > 1` 时注意力会跨样本泄漏，末端 `expand_as` 直接报错。修复需改前向结构，属于重新训练范畴。
+5. **`ConvLSTMFusion(12,6)` 形状不兼容**：该模块被注释未启用，保留原状以免改变 `state_dict` 键。
+
+### 🟡 仍存在（部署与维护）
+
+6. **关键路径仍相对 CWD**：第一代已加候选解析，但仍未引入配置中心。
+7. **中文字段命名混乱**：`dos`（海表密度）易被误读为溶解氧，同一物理量三种叫法。
+8. **`UI.spec` 的 `datas=[]`**：打包未包含 `.ui` / `.txt` / `.png`，产物 3.4 GB 未裁剪。
 
 ---
 
