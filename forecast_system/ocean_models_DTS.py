@@ -444,28 +444,32 @@ class STF_DFN(nn.Module):
         #   - 注册为 buffer → 会随 model.to(device) 一起迁移，CPU/GPU 都可用。
         self.register_buffer("example", torch.zeros(1, 1, 1, 8, 8), persistent=False)
 
+        # 均值场按「环境变量 → 主目录 → 备份目录」三级回退解析，
+        # 避免主数据目录损坏时整个模型无法构造。
+        ssd_path, ssd_src = resolve_dataset_path("dos", "step5_sliced/mean", f"{region}.npy")
+        sst_path, sst_src = resolve_dataset_path("analysed_sst", "step5_sliced/mean", f"{region}.npy")
+        sss_path, sss_src = resolve_dataset_path("sos", "step5_sliced/mean", f"{region}.npy")
+
+        for _path, _src, _name in ((ssd_path, ssd_src, "密度"), (sst_path, sst_src, "温度"),
+                                   (sss_path, sss_src, "盐度")):
+            if _src == "missing":
+                raise FileNotFoundError(f"区域 {region} 缺少{_name}均值文件: {_path}")
+            if _src == "backup":
+                print(f"[警告] 区域 {region} 的{_name}均值取自备份目录（时相可能与其它变量不一致）: {_path}")
+
         self.register_buffer(
             "average_array_ssd",
-            torch.as_tensor(
-                np.load(f'processed_data/dos/step5_sliced/mean/{region}.npy'),
-                dtype=torch.float32,
-            ),
+            torch.as_tensor(np.load(ssd_path), dtype=torch.float32),
             persistent=False,
         )
         self.register_buffer(
             "average_array_sst",
-            torch.as_tensor(
-                np.load(f'processed_data/analysed_sst/step5_sliced/mean/{region}.npy'),
-                dtype=torch.float32,
-            ),
+            torch.as_tensor(np.load(sst_path), dtype=torch.float32),
             persistent=False,
         )
         self.register_buffer(
             "average_array_sss",
-            torch.as_tensor(
-                np.load(f'processed_data/sos/step5_sliced/mean/{region}.npy'),
-                dtype=torch.float32,
-            ),
+            torch.as_tensor(np.load(sss_path), dtype=torch.float32),
             persistent=False,
         )
 
@@ -645,6 +649,54 @@ class STF_DFN(nn.Module):
         xs = (xs + self.average_array_sss.unsqueeze(dim=0).unsqueeze(dim=0).expand_as(xs)) * self.land_mask_tensor
 
         return xd, xt, xs
+
+
+# ---------------------------------------------------------------------------
+# 数据目录解析（支持主目录损坏时的备份回退）
+# ---------------------------------------------------------------------------
+_DEFAULT_DATA_ROOT = "processed_data"
+
+# 每个变量对应的目录级环境变量，便于显式指定
+_ENV_ALIAS = {
+    "analysed_sst": "BOHAI_SST_DIR",
+    "sos": "BOHAI_SSS_DIR",
+    "dos": "BOHAI_SSD_DIR",
+}
+
+
+def resolve_dataset_path(var_name, tail, filename):
+    """
+    解析 ``<变量目录>/<tail>/<filename>`` 的绝对路径。
+
+    原实现把相对路径写死，一旦目录缺失或损坏就直接抛 FileNotFoundError。
+    这里按优先级回退，并返回数据来源，便于调用方给出明确警告：
+
+      1. ``env``     —— 环境变量（如 BOHAI_SST_DIR）显式指定的变量目录
+      2. ``primary`` —— ``BOHAI_DATA_ROOT``（默认 processed_data）下的标准布局
+      3. ``backup``  —— ``processed_data_*`` 备份目录（主目录损坏时的替代）
+
+    返回:
+        (path, source) —— path 一定存在；都不存在时返回首个候选与 "missing"。
+    """
+    import glob as _glob
+    import os as _os
+
+    roots = []
+    alias = _ENV_ALIAS.get(var_name)
+    if alias and _os.environ.get(alias):
+        roots.append((_os.environ[alias], "env"))
+    roots.append((_os.environ.get("BOHAI_DATA_ROOT", _DEFAULT_DATA_ROOT), "primary"))
+    for d in sorted(_glob.glob("processed_data_*")):
+        if _os.path.isdir(d):
+            roots.append((d, "backup"))
+
+    for root, source in roots:
+        cand = _os.path.join(root, var_name, tail, filename)
+        if _os.path.exists(cand):
+            return cand, source
+
+    first = _os.path.join(roots[0][0], var_name, tail, filename)
+    return first, "missing"
 
 
 class Model_DTS(nn.Module):

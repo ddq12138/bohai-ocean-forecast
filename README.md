@@ -353,6 +353,41 @@ sequenceDiagram
 
 ---
 
+### 8.1 离线批量预报 `run_forecast.py`（已实跑验证）
+
+除了 GUI，仓库里还有一个不依赖 PyQt5 的命令行脚本，可直接用 `regions_models_DTS/` 的权重跑完整预报：
+
+```bash
+cd forecast_system
+python run_forecast.py                 # 全部 65 个有效区域
+python run_forecast.py --limit 5       # 试跑前 5 个区域
+python run_forecast.py --regions 0_8 4_4
+```
+
+输出到 `runs/forecast_<时间戳>/`：三个变量的 `(7, 80, 80)` npy、`forecast_overview.png` 总览图、`report.json`（逐区域耗时、权重匹配情况、跳过原因）。
+
+**实测结果**（CPU 推理，65 个区域全量）：
+
+| 项 | 结果 |
+|---|---|
+| 区域 | **65 / 65 全部成功**，跳过 0 |
+| 权重加载 | 每个区域 missing = 0、unexpected = 0（剥离 `Model.model.` 前缀后完全匹配） |
+| 总耗时 | 82.7 s（单区域 0.28 – 2.00 s） |
+| 密度 | 1019.24 – 1024.57 kg/m³，均值 1022.54 |
+| 温度 | 270.72 – 293.07 K（≈ −2.4 ~ 19.9 °C），均值 281.56 |
+| 盐度 | 29.40 – 31.30 PSU，均值 30.40 |
+| 空间拼装校验 | 预测场零值分布与陆地掩膜 **6400 / 6400 格点完全一致** |
+
+> 三项输出都落在真实渤海鲜值范围内，说明**权重与模型结构匹配、10×10 瓦片拼装正确**。
+
+**运行环境注意**：
+- Anaconda 环境需把 `Library\bin` 加入 `PATH`，否则 `import ssl` / numpy C 扩展会报 DLL 缺失；
+- Anaconda 的 MKL 与 PyTorch 的 OpenMP 冲突时设 `KMP_DUPLICATE_LIB_OK=TRUE` 绕过。
+
+**已知数据缺陷（重要）**：主目录 `processed_data/analysed_sst/` 文件系统损坏，SST 的输入与均值会自动回退到 `processed_data_2025.*` 备份，脚本会打印醒目警告。备份与盐度/密度的时相不一致，**该次结果仅用于验证链路，不能作为科学结论**。可用环境变量 `BOHAI_SST_DIR` 显式指向正确的 SST 目录。
+
+---
+
 ## 9. 大模型层（Agent + RAG + function calling）
 
 大模型不是「把数字拼进 prompt 调一次 API」，而是一个**带工具调用能力的分析助手**，代码在 [`forecast_system/llm/`](forecast_system/llm/)。

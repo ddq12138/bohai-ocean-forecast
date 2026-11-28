@@ -86,3 +86,7 @@ secrets.json
 # ---------- 本地交付包 ----------
 _dist/
 *.zip
+
+# ---------- 预报运行产物 ----------
+forecast_system/runs/
+
