@@ -497,15 +497,30 @@ _TOOL_DEFS = [
 ]
 
 
-class ToolRegistry:
-    """工具注册表：把 OpenAI function-calling 的 schema 与实际实现绑在一起。"""
+def available_tools():
+    """返回 [(名称, 描述)]，供界面渲染工具开关。"""
+    return [(d["name"], d["description"]) for d in _TOOL_DEFS]
 
-    def __init__(self, ctx: ForecastContext, retriever=None):
+
+class ToolRegistry:
+    """
+    工具注册表：把 OpenAI function-calling 的 schema 与实际实现绑在一起。
+
+    参数:
+    enabled : 可选的工具名集合。为 None 表示全部启用；
+              界面里可以让用户勾选只开放部分工具，缩窄模型的行动空间。
+    """
+
+    def __init__(self, ctx: ForecastContext, retriever=None, enabled=None):
         self.ctx = ctx
         self.retriever = retriever
         self._tools = {d["name"]: d for d in _TOOL_DEFS}
+        self.enabled = set(enabled) if enabled is not None else None
 
     # ---------------- schema ----------------
+    def _is_enabled(self, name: str) -> bool:
+        return self.enabled is None or name in self.enabled
+
     def schemas(self) -> list:
         return [
             {
@@ -517,10 +532,11 @@ class ToolRegistry:
                 },
             }
             for d in _TOOL_DEFS
+            if self._is_enabled(d["name"])
         ]
 
     def names(self) -> list:
-        return list(self._tools.keys())
+        return [n for n in self._tools if self._is_enabled(n)]
 
     # ---------------- 执行 ----------------
     def call(self, name: str, arguments: dict) -> dict:
@@ -530,6 +546,8 @@ class ToolRegistry:
         """
         if name not in self._tools:
             return {"error": f"未知工具 {name!r}。可用工具: {', '.join(self.names())}"}
+        if not self._is_enabled(name):
+            return {"error": f"工具 {name!r} 已被用户禁用。可用工具: {', '.join(self.names())}"}
         impl = self._tools[name]["impl"]
         try:
             if name == "retrieve_cases":

@@ -73,11 +73,12 @@ class ForecastAgent:
         retriever=None,
         max_rounds: int = 5,
         on_event: Optional[Callable[[str, dict], None]] = None,
+        enabled_tools=None,
     ):
         self.client = client
         self.ctx = ctx
         self.retriever = retriever
-        self.registry = ToolRegistry(ctx, retriever=retriever)
+        self.registry = ToolRegistry(ctx, retriever=retriever, enabled=enabled_tools)
         self.max_rounds = max_rounds
         self.on_event = on_event
 
@@ -169,10 +170,11 @@ class ForecastAgent:
 
     # ------------------------------------------------------------------
     def ask_stream(self, question: str, history: Optional[List[dict]] = None,
-                   on_delta: Optional[Callable[[str], None]] = None) -> AgentResult:
+                   on_delta: Optional[Callable[[str], None]] = None,
+                   should_stop: Optional[Callable[[], bool]] = None) -> AgentResult:
         """
         流式版本：文本增量通过 ``on_delta`` 实时回调，工具调用照常执行。
-        适合界面里「边生成边显示」的体验。
+        ``should_stop`` 返回 True 时在轮次边界中止，用于界面「停止」按钮。
         """
         retrieved = []
         if self.retriever is not None:
@@ -185,6 +187,9 @@ class ForecastAgent:
         steps: List[AgentStep] = []
 
         for round_idx in range(self.max_rounds):
+            if should_stop and should_stop():
+                return AgentResult(answer="（已由用户停止）", steps=steps,
+                                   rounds=round_idx, truncated=True)
             self._emit("thinking", {"round": round_idx + 1})
 
             text_parts, calls = [], []
@@ -219,6 +224,9 @@ class ForecastAgent:
             })
 
             for tc in calls:
+                if should_stop and should_stop():
+                    return AgentResult(answer="（已由用户停止）", steps=steps,
+                                       rounds=round_idx + 1, truncated=True)
                 self._emit("tool_call", {"name": tc.name, "arguments": tc.arguments})
                 output = self.registry.call(tc.name, tc.arguments)
                 steps.append(AgentStep(name=tc.name, arguments=tc.arguments, result=output))

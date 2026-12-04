@@ -2367,7 +2367,7 @@ class MarineApp(QMainWindow):
 
         # 数据集选择 - 黑色字体
         dataset_label = QLabel("数据集:")
-        dataset_label.setStyleSheet("color: black;")  # 添加这一行
+        dataset_label.setStyleSheet("color: #d8ecf7;")  # 添加这一行
         selector_layout.addWidget(dataset_label, 0, 0)
 
         dataset_combo = QComboBox()
@@ -2376,7 +2376,7 @@ class MarineApp(QMainWindow):
 
         # 变量选择 - 黑色字体
         var_label = QLabel("变量:")
-        var_label.setStyleSheet("color: black;")  # 添加这一行
+        var_label.setStyleSheet("color: #d8ecf7;")  # 添加这一行
         selector_layout.addWidget(var_label, 1, 0)
 
         var_combo = QComboBox()
@@ -2444,14 +2444,14 @@ class MarineApp(QMainWindow):
         if not dataset_name or dataset_name == "无符合要求的数据集":
             var_combo.clear()
             time_label.setText("未选择有效数据集")
-            time_label.setStyleSheet("color: black;")  # 确保黑色字体
+            time_label.setStyleSheet("color: #d8ecf7;")  # 确保黑色字体
             return
 
         ds = self.dataset_manager.get_dataset(dataset_name)
         if not ds:
             var_combo.clear()
             time_label.setText("数据集加载失败")
-            time_label.setStyleSheet("color: black;")  # 确保黑色字体
+            time_label.setStyleSheet("color: #d8ecf7;")  # 确保黑色字体
             return
 
         # 更新时间信息 - 黑色字体
@@ -2459,7 +2459,7 @@ class MarineApp(QMainWindow):
         start_date = np.datetime_as_string(ds.time.values[0], unit='D')
         end_date = np.datetime_as_string(ds.time.values[-1], unit='D')
         time_label.setText(f"{start_date} 至 {end_date} ({time_len}天)")
-        time_label.setStyleSheet("color: black;")  # 确保黑色字体
+        time_label.setStyleSheet("color: #d8ecf7;")  # 确保黑色字体
 
         # 更新变量列表 - 黑色字体
         var_combo.clear()
@@ -3938,6 +3938,15 @@ ocean_style = """
 
 
 # 应用样式表的主函数
+
+# 统一主题（见 ui_theme.py）——覆盖上面内置的 ocean_style。
+# 内置样式里使用了 Qt 不支持的 repeating-linear-gradient，会导致
+# 整份 QSS 被 Qt 静默丢弃（表现为界面没有配色）。
+try:
+    from ui_theme import OCEAN_QSS as ocean_style
+except Exception as _theme_err:  # noqa: BLE001
+    print(f"提示: 未能加载统一主题({_theme_err})，回退内置样式")
+
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setFont(QFont("Arial", 9))
