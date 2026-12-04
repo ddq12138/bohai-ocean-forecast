@@ -841,6 +841,8 @@ class MarineApp(QMainWindow):
                 self,
                 results_provider=self._ai_results,
                 regions_provider=self._ai_regions,
+                runner_provider=self._ai_runner,
+                results_consumer=self._ai_consume_results,
             )
             self.addDockWidget(Qt.RightDockWidgetArea, self.ai_dock)
 
@@ -874,6 +876,28 @@ class MarineApp(QMainWindow):
         if widget is None:
             return []
         return list(getattr(widget, "valid_regions", []) or [])
+
+    def _ai_runner(self):
+        """构造（并缓存）模型运行器，供 AI 真正触发推理。"""
+        if getattr(self, "_ai_runner_cache", None) is None:
+            from model_runtime import ForecastRunner
+
+            widget = getattr(self, "model_prediction_tab", None)
+            model_dir = getattr(widget, "region_model_dir_dts", "./regions_models_DTS") if widget else "./regions_models_DTS"
+            self._ai_runner_cache = ForecastRunner(model_dir=model_dir)
+        return self._ai_runner_cache
+
+    def _ai_consume_results(self, results):
+        """AI 触发推理后，把结果写回预测控件并重绘。"""
+        widget = getattr(self, "model_prediction_tab", None)
+        if widget is None or not results:
+            return
+        group = getattr(widget, "current_prediction_group", 1)
+        if group == 1:
+            widget.complete_prediction_group1 = dict(results)
+        else:
+            widget.complete_prediction_group2 = dict(results)
+        widget.update_all_plots()
 
     def init_menubar(self):
         menubar = self.menuBar()

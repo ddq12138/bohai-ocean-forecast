@@ -229,10 +229,14 @@ class AIAssistantDock(QDockWidget):
     """
 
     def __init__(self, parent, results_provider, regions_provider,
-                 record_dir=None, title="AI 分析助手"):
+                 record_dir=None, title="AI 分析助手",
+                 runner_provider=None, results_consumer=None):
         super().__init__(title, parent)
         self.results_provider = results_provider
         self.regions_provider = regions_provider
+        # 模型运行器：AI 通过它真正驱动小模型；结果推送回界面用 results_consumer
+        self.runner_provider = runner_provider
+        self.results_consumer = results_consumer
         self.record_dir = record_dir or os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "PYQTUIv7"
         )
@@ -382,9 +386,36 @@ class AIAssistantDock(QDockWidget):
             regions = list(self.regions_provider() or [])
         except Exception:
             regions = []
-        if not results:
+        if not results and self.runner_provider is None:
+            # 既没有预报结果、也没有模型运行器，才认为无法分析
             return None
-        return ForecastContext(results, regions=regions or None)
+        return ForecastContext(
+            results,
+            regions=regions or None,
+            runner=self._get_runner(),
+            on_results=self._push_results,
+        )
+
+    def _get_runner(self):
+        """惰性获取模型运行器（首次调用时才构造，避免拖慢面板启动）。"""
+        if self.runner_provider is None:
+            return None
+        try:
+            return self.runner_provider()
+        except Exception as e:  # noqa: BLE001
+            self._append("error", f"模型运行器不可用：{e}")
+            return None
+
+    def _push_results(self, results):
+        """AI 触发推理后，把新结果写回界面并重绘。"""
+        if not results:
+            return
+        try:
+            if self.results_consumer is not None:
+                self.results_consumer(results)
+                self._append("tool", f"推理结果已回填界面（{len(results)} 个变量），画布已刷新")
+        except Exception as e:  # noqa: BLE001
+            self._append("error", f"回填界面失败：{e}")
 
     # ------------------------------------------------------------------
     def _append(self, role: str, text: str) -> None:
@@ -397,8 +428,12 @@ class AIAssistantDock(QDockWidget):
         if not self.config.is_configured():
             self._append("error", f"未检测到密钥。\n{self.config.explain_missing_key()}")
             return False
-        if ctx is None or not ctx.variables:
-            self._append("error", "当前没有可分析的预报结果。请先到「模型预测」页执行一次全区域预测。")
+        if ctx is None:
+            self._append("error", "当前没有可分析的预报结果，也没有绑定模型运行器。")
+            return False
+        # 没有结果但能跑模型时允许继续（让 AI 现场触发推理）
+        if not ctx.variables and ctx.runner is None:
+            self._append("error", "当前没有预报结果，也没有可用的模型运行器。请先到「模型预测」页执行一次预测。")
             return False
         if self.worker is not None and self.worker.isRunning():
             self._append("error", "上一个分析任务还在进行，请稍候或点「停止」。")

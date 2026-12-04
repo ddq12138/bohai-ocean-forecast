@@ -54,12 +54,23 @@ class ToolError(Exception):
 
 
 class ForecastContext:
-    """一次预测结果的只读视图，供各工具查询。"""
+    """
+    一次预测结果的只读视图，供各工具查询。
 
-    def __init__(self, results: dict, regions=None, max_lead_day: int = 7):
+    除结果本身外，还可以携带：
+    runner      —— 模型运行器（有它，AI 才能真的触发推理）
+    on_results  —— 推理完成后把新结果推回界面的回调
+    progress    —— 进度回调 (已完成, 总数, 当前区域)
+    """
+
+    def __init__(self, results: dict, regions=None, max_lead_day: int = 7,
+                 runner=None, on_results=None, progress=None):
         self.results = {k: np.asarray(v, dtype=float) for k, v in (results or {}).items()}
         self.regions = list(regions or [])
         self.max_lead_day = max_lead_day
+        self.runner = runner
+        self.on_results = on_results
+        self.progress = progress
 
     # ---------------- 基础查询 ----------------
     @property
@@ -361,6 +372,83 @@ def _tool_forecast_summary(ctx: ForecastContext, **_):
     return {"variable_count": len(out), "summaries": out}
 
 
+def _tool_model_status(ctx: ForecastContext, **_):
+    """查询模型运行器状态：设备、模型数、数据是否就绪、SST 来源。"""
+    runner = getattr(ctx, "runner", None)
+    if runner is None:
+        raise ToolError(
+            "当前会话没有绑定模型运行器，无法查询或执行推理。"
+            "（需要从主界面打开 AI 面板，而不是单独导入本模块）"
+        )
+    return runner.status()
+
+
+def _summarize_run(res: dict) -> dict:
+    """把推理结果压缩成紧凑摘要，避免把 7×80×80 的大数组塞回模型。"""
+    results = res.get("results") or {}
+    stats = {}
+    for var, arr in results.items():
+        arr = np.asarray(arr)
+        ocean = arr[arr != 0]
+        if ocean.size == 0:
+            continue
+        d1 = arr[0][arr[0] != 0]
+        d7 = arr[-1][arr[-1] != 0]
+        stats[var] = {
+            "day1_mean": round(float(d1.mean()), 2) if d1.size else None,
+            "day7_mean": round(float(d7.mean()), 2) if d7.size else None,
+            "min": round(float(ocean.min()), 2),
+            "max": round(float(ocean.max()), 2),
+        }
+    out = {
+        "ok_regions": len(res.get("ok", [])),
+        "skipped_regions": len(res.get("skipped", [])),
+        "elapsed_seconds": res.get("elapsed"),
+        "variables": stats,
+    }
+    if res.get("ok"):
+        out["regions_done"] = [o["region"] for o in res["ok"]]
+    if res.get("skipped"):
+        out["skip_reasons"] = res["skipped"][:5]
+    return out
+
+
+def _tool_predict_regions(ctx: ForecastContext, regions="", max_regions: int = 6, **_):
+    """
+    真正调用 DTS 小模型执行推理。
+
+    这是让大模型「驱动」小模型的入口：模型提出要预测哪些区域，
+    本地加载对应 .model 权重、跑 7 天预报，再把结果推回界面。
+    """
+    runner = getattr(ctx, "runner", None)
+    if runner is None:
+        raise ToolError("当前会话没有绑定模型运行器，无法执行推理")
+
+    if isinstance(regions, str):
+        selected = [r.strip() for r in regions.replace(";", ",").split(",") if r.strip()]
+    elif isinstance(regions, (list, tuple)):
+        selected = [str(r).strip() for r in regions if str(r).strip()]
+    else:
+        selected = []
+
+    limit = max(1, min(int(max_regions), 20))
+    res = runner.run(selected or None, limit=limit, progress=getattr(ctx, "progress", None))
+
+    if not res.get("results"):
+        reasons = res.get("skipped", [])[:3]
+        raise ToolError(f"推理没有产生结果。可能原因：{reasons}")
+
+    # 把结果推回界面，并更新本上下文，方便后续工具继续查询
+    if getattr(ctx, "on_results", None):
+        try:
+            ctx.on_results(res["results"])
+        except Exception:
+            pass
+    ctx.results.update(res["results"])
+
+    return _summarize_run(res)
+
+
 def _tool_retrieve_cases(ctx: ForecastContext, query: str, k: int = 3, retriever=None, **_):
     """从历史评估记录中检索相似案例（RAG）。"""
     if retriever is None:
@@ -480,6 +568,34 @@ _TOOL_DEFS = [
             "required": ["variable_a", "variable_b"],
         },
         "impl": _tool_variable_correlation,
+    },
+    {
+        "name": "model_status",
+        "description": "查询小模型运行器的状态：推理设备（CPU/GPU）、可用模型数量、"
+                       "输入数据是否就绪、SSR/SST 数据来源。想确认「现在能不能跑」时先调用它。",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+        "impl": _tool_model_status,
+    },
+    {
+        "name": "predict_regions",
+        "description": "实际执行 DTS 小模型推理：对指定区域（或自动挑选）跑 7 天预报，"
+                       "结果会自动推送到界面并返回紧凑统计。这是唯一会真正运行模型的工具。"
+                       "注意它会消耗实际计算时间，单次最多建议 6–8 个区域。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "regions": {
+                    "type": "string",
+                    "description": "逗号分隔的区域编号，如 '0_8,4_4'；留空表示由系统挑选",
+                },
+                "max_regions": {
+                    "type": "integer",
+                    "description": "最多推理多少个区域（1–20），默认 6",
+                },
+            },
+            "required": [],
+        },
+        "impl": _tool_predict_regions,
     },
     {
         "name": "retrieve_cases",

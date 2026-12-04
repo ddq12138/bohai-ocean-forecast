@@ -127,6 +127,45 @@ def test_tools() -> None:
                    {"variable_a": "SST", "variable_b": "SST"})
     check("tools: 同变量相关应报错", "error" in out, str(out)[:120])
 
+    # ---- 模型驱动类工具 ----
+    out = reg.call("model_status", {})
+    check("tools: 无 runner 时 model_status 报错", "error" in out, str(out)[:120])
+    out = reg.call("predict_regions", {})
+    check("tools: 无 runner 时 predict_regions 报错", "error" in out, str(out)[:120])
+
+    class FakeRunner:
+        """用假运行器验证「AI 驱动小模型」的接线，不需要 torch。"""
+
+        def __init__(self):
+            self.calls = []
+
+        def status(self):
+            return {"device": "cpu", "model_count": 65, "data_ready": True}
+
+        def run(self, regions=None, limit=8, progress=None):
+            self.calls.append((regions, limit))
+            arr = np.zeros((7, 80, 80), dtype=float)
+            arr[:, 0:8, 0:8] = 300.0
+            return {"results": {"Sea Surface Temperature": arr},
+                    "ok": [{"region": (regions or ["0_8"])[0]}],
+                    "skipped": [], "elapsed": 0.01}
+
+    ctx2 = make_context()
+    ctx2.runner = FakeRunner()
+    pushed = []
+    ctx2.on_results = lambda r: pushed.append(r)
+    reg2 = ToolRegistry(ctx2)
+
+    out = reg2.call("model_status", {})
+    check("tools: model_status 走 runner", out.get("model_count") == 65, str(out)[:120])
+
+    out = reg2.call("predict_regions", {"regions": "0_8,4_4", "max_regions": 2})
+    check("tools: predict_regions 返回摘要",
+          out.get("ok_regions") == 1 and "variables" in out, str(out)[:160])
+    check("tools: predict_regions 触发回填", len(pushed) == 1, f"pushed={len(pushed)}")
+    check("tools: predict_regions 解析区域串",
+          ctx2.runner.calls == [(["0_8", "4_4"], 2)], str(ctx2.runner.calls))
+
     # 错误参数应被捕获成 error 而不是抛异常
     out = reg.call("spatial_stats", {"variable": "SST", "day": 99})
     check("tools: 越界 day 返回 error", "error" in out, str(out)[:120])
