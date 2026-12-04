@@ -45,6 +45,44 @@ def torch_load_safe(path, device):
         return torch.load(path, map_location=device)
 
 
+# 每个变量对应的目录级环境变量
+_VAR_ENV_ALIAS = {
+    "analysed_sst": "BOHAI_SST_DIR",
+    "sos": "BOHAI_SSS_DIR",
+    "dos": "BOHAI_SSD_DIR",
+}
+
+
+def resolve_var_dir(output_dir, var_name, *parts):
+    """
+    解析 ``<变量目录>/<parts...>``，支持三级回退：
+
+      1. 环境变量（BOHAI_SST_DIR 等）显式指定的变量目录
+      2. ``output_dir``（默认 processed_data）
+      3. ``processed_data_*`` 备份目录
+
+    原实现直接把 ``os.path.join(self.output_dir, ...)`` 当目录使用，
+    主数据目录一旦损坏（如 analysed_sst）整组预测就失败。这里做与
+    模型侧 ``ocean_models_DTS.resolve_dataset_path`` 一致的回退。
+    """
+    import glob
+
+    roots = []
+    alias = _VAR_ENV_ALIAS.get(var_name)
+    if alias and os.environ.get(alias):
+        roots.append(os.environ[alias])
+    roots.append(output_dir)
+    for d in sorted(glob.glob("processed_data_*")):
+        if os.path.isdir(d):
+            roots.append(d)
+
+    for root in roots:
+        cand = os.path.join(root, var_name, *parts)
+        if os.path.isdir(cand):
+            return cand
+    return os.path.join(roots[0], var_name, *parts)
+
+
 class ModelPredictionWidget(QWidget):
     def __init__(self, parent, output_dir):
         super().__init__(parent)
@@ -820,38 +858,30 @@ class PredictionThread(QThread):
         j = region_id % 10
         region_folder_name = f"{i}_{j}"
 
-        # 1. 加载温度deta数据
-        base_folder = os.path.join(self.output_dir, "analysed_sst", "step5_sliced", "deta")
+        # 1. 加载温度deta数据（主目录损坏时自动回退到备份）
+        base_folder = resolve_var_dir(self.output_dir, "analysed_sst", "step5_sliced", "deta")
         var_folder = os.path.join(base_folder, region_folder_name)
         if not self.load_var_data(var_folder, dates, 'analysed_sst_deta', data):
             self.progress_signal.emit("加载温度数据失败")
             return None
 
         # 2. 加载盐度deta数据
-        base_folder = os.path.join(self.output_dir, "sos", "step5_sliced", "deta")
+        base_folder = resolve_var_dir(self.output_dir, "sos", "step5_sliced", "deta")
         var_folder = os.path.join(base_folder, region_folder_name)
         if not self.load_var_data(var_folder, dates, 'sos_deta', data):
             self.progress_signal.emit("加载盐度数据失败")
             return None
 
         # 3. 加载密度VMD分量
-        # 模式1数据
-        vmd1_folder = os.path.join(self.output_dir, "dos", "step5_sliced", "vmd", "mode_1", region_folder_name)
-        if not self.load_var_data(vmd1_folder, dates, 'dos_vmd1', data, prefix="vmd1_"):
-            self.progress_signal.emit("加载密度VMD分量1失败")
-            return None
-
-        # 模式2数据
-        vmd2_folder = os.path.join(self.output_dir, "dos", "step5_sliced", "vmd", "mode_2", region_folder_name)
-        if not self.load_var_data(vmd2_folder, dates, 'dos_vmd2', data, prefix="vmd2_"):
-            self.progress_signal.emit("加载密度VMD分量2失败")
-            return None
-
-        # 模式3数据
-        vmd3_folder = os.path.join(self.output_dir, "dos", "step5_sliced", "vmd", "mode_3", region_folder_name)
-        if not self.load_var_data(vmd3_folder, dates, 'dos_vmd3', data, prefix="vmd3_"):
-            self.progress_signal.emit("加载密度VMD分量3失败")
-            return None
+        # 注意：VMD 目录下的文件名是 day_001.npy，**没有** vmd1_ 之类前缀。
+        # 原实现传了 prefix="vmd1_"，导致永远匹配不到，再靠「取最后一个文件」
+        # 的兜底逻辑才没崩——等于 21 天全部喂了同一个文件。
+        for mode, key in ((1, 'dos_vmd1'), (2, 'dos_vmd2'), (3, 'dos_vmd3')):
+            folder = resolve_var_dir(self.output_dir, "dos", "step5_sliced", "vmd",
+                                     f"mode_{mode}", region_folder_name)
+            if not self.load_var_data(folder, dates, key, data):
+                self.progress_signal.emit(f"加载密度VMD分量{mode}失败")
+                return None
 
         # 转换为NumPy数组
         for key in data:
@@ -876,19 +906,19 @@ class PredictionThread(QThread):
         region_folder_name = f"{i}_{j}"
 
         # 1. 加载叶绿素deta数据
-        base_folder = os.path.join(self.output_dir, "chl", "step5_sliced", "deta")
+        base_folder = resolve_var_dir(self.output_dir, "chl", "step5_sliced", "deta")
         var_folder = os.path.join(base_folder, region_folder_name)
         if not self.load_var_data(var_folder, dates, 'chl_deta', data):
             return None
 
         # 2. 加载溶解氧deta数据
-        base_folder = os.path.join(self.output_dir, "o2", "step5_sliced", "deta")
+        base_folder = resolve_var_dir(self.output_dir, "o2", "step5_sliced", "deta")
         var_folder = os.path.join(base_folder, region_folder_name)
         if not self.load_var_data(var_folder, dates, 'o2_deta', data):
             return None
 
         # 3. 加载初级生产力deta数据
-        base_folder = os.path.join(self.output_dir, "nppv", "step5_sliced", "deta")
+        base_folder = resolve_var_dir(self.output_dir, "nppv", "step5_sliced", "deta")
         var_folder = os.path.join(base_folder, region_folder_name)
         if not self.load_var_data(var_folder, dates, 'nppv_deta', data):
             return None
