@@ -104,6 +104,29 @@ def test_tools() -> None:
     out = reg.call("compare_days", {"variable": "SST", "day_from": 0, "day_to": 6})
     check("tools: compare_days", out.get("mean_change", 0) > 0, str(out)[:120])
 
+    # 新增工具
+    out = reg.call("forecast_summary", {})
+    check("tools: forecast_summary 覆盖全部变量",
+          out.get("variable_count") == 6, str(out)[:120])
+
+    out = reg.call("find_anomalies", {"variable": "SST", "day": 1, "threshold": 2.0})
+    check("tools: find_anomalies 返回结构",
+          "anomalies" in out and "baseline_median" in out, str(out)[:150])
+
+    out = reg.call("variable_correlation",
+                   {"variable_a": "SST", "variable_b": "Chlorophyll", "mode": "spatial"})
+    check("tools: variable_correlation 空间模式",
+          "mean_r" in out and -1.0 <= out["mean_r"] <= 1.0, str(out)[:120])
+
+    out = reg.call("variable_correlation",
+                   {"variable_a": "SST", "variable_b": "Chlorophyll", "mode": "temporal"})
+    check("tools: variable_correlation 时间模式",
+          "mean_r" in out or "error" in out, str(out)[:120])
+
+    out = reg.call("variable_correlation",
+                   {"variable_a": "SST", "variable_b": "SST"})
+    check("tools: 同变量相关应报错", "error" in out, str(out)[:120])
+
     # 错误参数应被捕获成 error 而不是抛异常
     out = reg.call("spatial_stats", {"variable": "SST", "day": 99})
     check("tools: 越界 day 返回 error", "error" in out, str(out)[:120])

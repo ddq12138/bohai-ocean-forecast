@@ -190,6 +190,77 @@ class LLMClient:
             if callable(close):
                 close()
 
+    def chat_stream_events(self, messages: list, tools: Optional[list] = None,
+                           temperature: Optional[float] = None) -> Iterator[dict]:
+        """
+        流式对话，产出结构化事件：
+
+            {"type": "content", "text": "增量文本"}
+            {"type": "done", "text": "完整文本", "tool_calls": [ToolCall, ...]}
+
+        与 ``chat(stream=True)`` 的区别：这里额外解析 ``delta.tool_calls``
+        （流式模式下工具调用是按 index 分片下发的，需要累积拼接），
+        因此可以在流式的同时保留 function calling 能力。
+        """
+        if not self.config.is_configured():
+            raise LLMError(self.config.explain_missing_key())
+
+        payload = self._build_payload(messages, tools, temperature, False, True)
+        status, resp = self._with_retry(
+            lambda: self._transport(
+                self.config.chat_url(), self._headers(), payload, self.config.timeout, True
+            )
+        )
+
+        chunks: list = []
+        slots: dict = {}   # index -> {"id","name","arguments"}
+        try:
+            for raw in resp:
+                line = (raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray))
+                        else str(raw)).strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                body = line[5:].strip()
+                if body == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(body)
+                except json.JSONDecodeError:
+                    continue
+
+                for choice in obj.get("choices", []):
+                    delta = choice.get("delta") or {}
+                    piece = delta.get("content")
+                    if piece:
+                        chunks.append(piece)
+                        yield {"type": "content", "text": piece}
+
+                    for tc in delta.get("tool_calls") or []:
+                        idx = tc.get("index", 0)
+                        slot = slots.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                        if tc.get("id"):
+                            slot["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            slot["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            slot["arguments"] += fn["arguments"]
+        finally:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
+
+        calls = []
+        for idx in sorted(slots):
+            s = slots[idx]
+            try:
+                args = json.loads(s["arguments"] or "{}")
+            except json.JSONDecodeError:
+                args = {"__raw__": s["arguments"]}
+            calls.append(ToolCall(id=s["id"], name=s["name"], arguments=args))
+
+        yield {"type": "done", "text": "".join(chunks), "tool_calls": calls}
+
     @staticmethod
     def _parse_response(data: dict) -> ChatResult:
         if "error" in data and not data.get("choices"):

@@ -3683,15 +3683,14 @@ ocean_style = """
         stop:0.5 #0a2a43,
         stop:1 #071f33
     );
-    
-    /* 波浪条纹效果 */
-    background-image: repeating-linear-gradient(
-        -5deg,
-        transparent,
-        transparent 10px,
-        rgba(255, 255, 255, 0.1) 10px,
-        rgba(255, 255, 255, 0.1) 20px
-    );
+
+    /* 注意：这里原本有一条
+     *   background-image: repeating-linear-gradient(-5deg, ...);
+     * Qt Style Sheet 只支持 qlineargradient / qradialgradient / qconicalgradient，
+     * 不支持 CSS 的 repeating-linear-gradient。实测该写法会导致 Qt **静默丢弃
+     * 整个样式表**，界面退回默认白灰配色（表现为"界面没有颜色"）。
+     * 已移除；如需条纹质感，应改用贴图 background-image: url(...)。
+     */
     }
 
     /* 2. 文本显示控件 */

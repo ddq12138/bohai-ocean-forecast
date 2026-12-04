@@ -228,6 +228,139 @@ def _tool_compare_days(ctx: ForecastContext, variable: str, day_from: int, day_t
     }
 
 
+def _tool_find_anomalies(ctx: ForecastContext, variable: str, day: int, threshold: float = 2.0, **_):
+    """
+    异常区域检测：按各区域均值计算中位数与 MAD（绝对中位差），
+    找出偏离超过 threshold 倍稳健标准差的区域。
+
+    用中位数 + MAD 而不是均值 + 标准差，是因为海域里少量极端值
+    会把均值和标准差一起拉偏，导致「异常」被淹没。
+    """
+    var = ctx.resolve_variable(variable)
+    arr = ctx.field(var, int(day))
+
+    regions, values = [], []
+    for i in range(10):
+        for j in range(10):
+            vals = _ocean_only(arr[i * 8:(i + 1) * 8, j * 8:(j + 1) * 8])
+            if vals.size:
+                regions.append(f"{i}_{j}")
+                values.append(float(vals.mean()))
+
+    if len(values) < 3:
+        raise ToolError("有效区域太少，无法做异常检测")
+
+    med = float(np.median(values))
+    mad = float(np.median(np.abs(np.array(values) - med)))
+    # 1.4826 使 MAD 在正态分布下与标准差一致
+    scale = 1.4826 * mad if mad > 1e-12 else 0.0
+    if scale == 0.0:
+        return {"variable": var, "day": int(day) + 1, "note": "各区域差异过小，未检出异常", "anomalies": []}
+
+    flags = []
+    for r, v in zip(regions, values):
+        z = (v - med) / scale
+        if abs(z) >= float(threshold):
+            flags.append({"region": r, "mean": _fmt(v), "z_score": _fmt(z),
+                          "direction": "偏高" if z > 0 else "偏低"})
+    flags.sort(key=lambda d: -abs(d["z_score"]))
+
+    return {
+        "variable": var,
+        "day": int(day) + 1,
+        "unit": VARIABLE_UNITS.get(var, ""),
+        "baseline_median": _fmt(med),
+        "robust_scale": _fmt(scale, 4),
+        "threshold": float(threshold),
+        "anomaly_count": len(flags),
+        "anomalies": flags[:10],
+    }
+
+
+def _tool_variable_correlation(ctx: ForecastContext, variable_a: str, variable_b: str, mode: str = "spatial", **_):
+    """
+    两个变量之间的相关性。
+
+    mode="spatial"：把 7 天 × 海域格点展平后求 Pearson r（看空间形态是否同步）；
+    mode="temporal"：逐区域看 7 天序列的 r，再取平均（看时间演变是否同步）。
+    """
+    va = ctx.resolve_variable(variable_a)
+    vb = ctx.resolve_variable(variable_b)
+    if va == vb:
+        raise ToolError("请提供两个不同的变量")
+
+    A, B = ctx.results[va], ctx.results[vb]
+    if A.shape != B.shape:
+        raise ToolError(f"两个变量形状不一致: {A.shape} vs {B.shape}")
+
+    if mode == "temporal":
+        rs = []
+        for i in range(10):
+            for j in range(10):
+                a = A[:, i * 8:(i + 1) * 8, j * 8:(j + 1) * 8]
+                b = B[:, i * 8:(i + 1) * 8, j * 8:(j + 1) * 8]
+                m = (a[0] != 0) & (b[0] != 0)
+                if m.sum() < 4:
+                    continue
+                a_ts = a[:, m].mean(axis=1)
+                b_ts = b[:, m].mean(axis=1)
+                if a_ts.std() < 1e-12 or b_ts.std() < 1e-12:
+                    continue
+                rs.append(float(np.corrcoef(a_ts, b_ts)[0, 1]))
+        if not rs:
+            raise ToolError("没有足够的变化区域可用于时间相关性分析")
+        return {"variable_a": va, "variable_b": vb, "mode": "temporal",
+                "regions_used": len(rs), "mean_r": _fmt(np.mean(rs), 4),
+                "min_r": _fmt(np.min(rs), 4), "max_r": _fmt(np.max(rs), 4)}
+
+    # 空间模式：逐日求 r 后平均
+    rs = []
+    for d in range(A.shape[0]):
+        m = (A[d] != 0) & (B[d] != 0)
+        if m.sum() < 10:
+            continue
+        a, b = A[d][m], B[d][m]
+        if a.std() < 1e-12 or b.std() < 1e-12:
+            continue
+        rs.append(float(np.corrcoef(a, b)[0, 1]))
+    if not rs:
+        raise ToolError("没有足够的海域格点可用于空间相关性分析")
+    return {"variable_a": va, "variable_b": vb, "mode": "spatial",
+            "daily_r": [_fmt(r, 4) for r in rs],
+            "mean_r": _fmt(np.mean(rs), 4)}
+
+
+def _tool_forecast_summary(ctx: ForecastContext, **_):
+    """
+    一次返回全部变量的紧凑摘要（第1天、第7天海域均值、变化量、最热/最冷区域）。
+    比逐个调用 basin_series + top_regions 省好几轮工具调用。
+    """
+    out = []
+    for var in ctx.variables:
+        arr = ctx.results[var]
+        d1, d7 = _ocean_only(arr[0]), _ocean_only(arr[-1])
+        if d1.size == 0 or d7.size == 0:
+            continue
+        # 第 7 天的区域极值
+        reg_scores = []
+        for i in range(10):
+            for j in range(10):
+                vals = _ocean_only(arr[-1][i * 8:(i + 1) * 8, j * 8:(j + 1) * 8])
+                if vals.size:
+                    reg_scores.append((f"{i}_{j}", float(vals.mean())))
+        reg_scores.sort(key=lambda x: x[1], reverse=True)
+        out.append({
+            "variable": var,
+            "unit": VARIABLE_UNITS.get(var, ""),
+            "day1_mean": _fmt(d1.mean()),
+            "day7_mean": _fmt(d7.mean()),
+            "change": _fmt(d7.mean() - d1.mean()),
+            "top_region_day7": {"region": reg_scores[0][0], "mean": _fmt(reg_scores[0][1])} if reg_scores else None,
+            "bottom_region_day7": {"region": reg_scores[-1][0], "mean": _fmt(reg_scores[-1][1])} if reg_scores else None,
+        })
+    return {"variable_count": len(out), "summaries": out}
+
+
 def _tool_retrieve_cases(ctx: ForecastContext, query: str, k: int = 3, retriever=None, **_):
     """从历史评估记录中检索相似案例（RAG）。"""
     if retriever is None:
@@ -310,6 +443,43 @@ _TOOL_DEFS = [
             "required": ["variable", "day_from", "day_to"],
         },
         "impl": _tool_compare_days,
+    },
+    {
+        "name": "forecast_summary",
+        "description": "一次性获取全部变量的紧凑摘要（第1天/第7天海域均值、变化量、最热与最冷区域）。"
+                       "想先了解全局时优先调用它，比逐个变量查询省轮数。",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+        "impl": _tool_forecast_summary,
+    },
+    {
+        "name": "find_anomalies",
+        "description": "在某一天的某个变量上检测异常区域：以中位数和 MAD 为基准，"
+                       "找出偏离超过 threshold 倍稳健标准差的区域，返回区域编号与 z 分数。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "variable": {"type": "string"},
+                "day": {"type": "integer", "description": "预报时效，1..7"},
+                "threshold": {"type": "number", "description": "z 分数阈值，默认 2.0"},
+            },
+            "required": ["variable", "day"],
+        },
+        "impl": _tool_find_anomalies,
+    },
+    {
+        "name": "variable_correlation",
+        "description": "计算两个变量之间的相关性。mode=spatial 看空间形态是否同步，"
+                       "mode=temporal 看各区域 7 天演变是否同步。返回 Pearson r。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "variable_a": {"type": "string"},
+                "variable_b": {"type": "string"},
+                "mode": {"type": "string", "enum": ["spatial", "temporal"]},
+            },
+            "required": ["variable_a", "variable_b"],
+        },
+        "impl": _tool_variable_correlation,
     },
     {
         "name": "retrieve_cases",

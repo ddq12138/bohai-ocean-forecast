@@ -168,6 +168,68 @@ class ForecastAgent:
         )
 
     # ------------------------------------------------------------------
+    def ask_stream(self, question: str, history: Optional[List[dict]] = None,
+                   on_delta: Optional[Callable[[str], None]] = None) -> AgentResult:
+        """
+        流式版本：文本增量通过 ``on_delta`` 实时回调，工具调用照常执行。
+        适合界面里「边生成边显示」的体验。
+        """
+        retrieved = []
+        if self.retriever is not None:
+            try:
+                retrieved = self.retriever.retrieve(question, k=3)
+            except Exception:
+                retrieved = []
+
+        messages = build_messages(question, ctx=self.ctx, retrieved=retrieved, history=history)
+        steps: List[AgentStep] = []
+
+        for round_idx in range(self.max_rounds):
+            self._emit("thinking", {"round": round_idx + 1})
+
+            text_parts, calls = [], []
+            for ev in self.client.chat_stream_events(messages, tools=self.registry.schemas()):
+                if ev["type"] == "content":
+                    text_parts.append(ev["text"])
+                    if on_delta:
+                        try:
+                            on_delta(ev["text"])
+                        except Exception:
+                            pass
+                elif ev["type"] == "done":
+                    calls = ev["tool_calls"]
+                    if ev["text"] and not text_parts:
+                        text_parts.append(ev["text"])
+
+            text = "".join(text_parts)
+
+            if not calls:
+                return AgentResult(answer=text or "（模型未返回文本）",
+                                   steps=steps, rounds=round_idx + 1)
+
+            messages.append({
+                "role": "assistant",
+                "content": text,
+                "tool_calls": [
+                    {"id": tc.id, "type": "function",
+                     "function": {"name": tc.name,
+                                  "arguments": json.dumps(tc.arguments, ensure_ascii=False)}}
+                    for tc in calls
+                ],
+            })
+
+            for tc in calls:
+                self._emit("tool_call", {"name": tc.name, "arguments": tc.arguments})
+                output = self.registry.call(tc.name, tc.arguments)
+                steps.append(AgentStep(name=tc.name, arguments=tc.arguments, result=output))
+                self._emit("tool_result", {"name": tc.name, "result": output})
+                messages.append({"role": "tool", "tool_call_id": tc.id, "name": tc.name,
+                                 "content": json.dumps(output, ensure_ascii=False)})
+
+        return AgentResult(answer="（已达到工具调用上限，请细化问题后重试）",
+                           steps=steps, rounds=self.max_rounds, truncated=True)
+
+    # ------------------------------------------------------------------
     def explain(self) -> AgentResult:
         """一键解读：让模型自行决定查哪些数值。"""
         from .prompts import build_explain_prompt

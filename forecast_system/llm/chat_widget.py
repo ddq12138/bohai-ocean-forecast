@@ -18,6 +18,7 @@ import json
 import os
 
 from PyQt5.QtCore import QThread, pyqtSignal
+from PyQt5.QtGui import QTextCursor
 from PyQt5.QtWidgets import (
     QComboBox,
     QDockWidget,
@@ -43,6 +44,7 @@ class AgentWorker(QThread):
     """在后台线程里跑一次 agent 调用，避免阻塞界面。"""
 
     event_signal = pyqtSignal(str, dict)
+    delta_signal = pyqtSignal(str)       # 流式文本增量
     done_signal = pyqtSignal(str, str)   # (最终答案, 工具调用轨迹)
     error_signal = pyqtSignal(str)
 
@@ -63,7 +65,12 @@ class AgentWorker(QThread):
                 retriever=self.retriever,
                 on_event=lambda name, payload: self.event_signal.emit(name, payload),
             )
-            result = agent.ask(self.question, history=self.history)
+            # 流式：文本增量边走边显示，工具调用照常执行
+            result = agent.ask_stream(
+                self.question,
+                history=self.history,
+                on_delta=lambda t: self.delta_signal.emit(t),
+            )
             self.done_signal.emit(result.answer, result.transcript())
         except Exception as e:  # 网络/鉴权/解析异常统一回传界面
             self.error_signal.emit(f"{type(e).__name__}: {e}")
@@ -92,6 +99,11 @@ class AIAssistantDock(QDockWidget):
         self.retriever = None
         self._retriever_built = False
         self.worker = None
+        # 流式与导出所需的状态
+        self._streamed_chars = 0
+        self.last_question = ""
+        self.last_answer = ""
+        self.last_transcript = ""
 
         self.setObjectName("aiAssistantDock")
         self.setAllowedAreas(self.allowedAreas())
@@ -157,6 +169,10 @@ class AIAssistantDock(QDockWidget):
         self.clear_btn = QPushButton("清空")
         self.clear_btn.clicked.connect(self.clear_transcript)
         input_row.addWidget(self.clear_btn)
+
+        self.export_btn = QPushButton("导出报告")
+        self.export_btn.clicked.connect(self.export_report)
+        input_row.addWidget(self.export_btn)
 
         layout.addLayout(input_row)
         self.setWidget(container)
@@ -224,6 +240,10 @@ class AIAssistantDock(QDockWidget):
 
         self._ensure_retriever()
         self._append("user", question)
+        self.last_question = question
+        self._streamed_chars = 0
+        # 流式：先插入回答前缀，后续增量直接追加到末尾
+        self.transcript.append('<b style="color:#26a269">[assistant]</b> ')
         self.send_btn.setEnabled(False)
         self.explain_btn.setEnabled(False)
 
@@ -231,6 +251,7 @@ class AIAssistantDock(QDockWidget):
             question, ctx, self.retriever, self.config, history=list(self.history), parent=self
         )
         self.worker.event_signal.connect(self._on_event)
+        self.worker.delta_signal.connect(self._on_delta)
         self.worker.done_signal.connect(self._on_done)
         self.worker.error_signal.connect(self._on_error)
         self.worker.start()
@@ -250,6 +271,17 @@ class AIAssistantDock(QDockWidget):
         self._start(build_explain_prompt(ctx))
 
     # ------------------------------------------------------------------
+    def _on_delta(self, text: str):
+        """流式增量：直接追加到当前光标位置。"""
+        if not text:
+            return
+        self._streamed_chars += len(text)
+        cursor = self.transcript.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        cursor.insertText(text)
+        self.transcript.setTextCursor(cursor)
+        self.transcript.ensureCursorVisible()
+
     def _on_event(self, name: str, payload: dict):
         if name == "tool_call":
             args = json.dumps(payload.get("arguments", {}), ensure_ascii=False)
@@ -261,12 +293,69 @@ class AIAssistantDock(QDockWidget):
             self._append("tool", f"{payload.get('name')} 返回 {data}")
 
     def _on_done(self, answer: str, transcript: str):
-        self._append("assistant", answer)
-        if transcript and transcript != "（未调用工具）":
-            self.history.append({"role": "user", "content": "（上一轮已通过工具完成分析）"})
-            self.history.append({"role": "assistant", "content": answer})
-            self.history = self.history[-8:]  # 只保留最近几轮，控制 prompt 长度
+        if self._streamed_chars == 0:
+            # 没有流式增量（例如模型一次性返回），补渲染完整答案
+            self._append("assistant", answer)
+        else:
+            self.transcript.append("")  # 流式结束后换行
+        self.last_answer = answer
+        self.last_transcript = transcript
+        self.history.append({"role": "user", "content": "（上一轮已通过工具完成分析）"})
+        self.history.append({"role": "assistant", "content": answer})
+        self.history = self.history[-8:]  # 只保留最近几轮，控制 prompt 长度
         self._restore_buttons()
+
+    # ------------------------------------------------------------------
+    def export_report(self):
+        """把最近一次问答 + 工具轨迹导出为 Markdown 分析报告。"""
+        if not self.last_answer:
+            self._append("error", "还没有可导出的分析结果，请先提问或点「一键解读」。")
+            return
+
+        import datetime
+        import os
+
+        ctx = self._current_context()
+        out_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               "runs", "reports")
+        os.makedirs(out_dir, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = os.path.join(out_dir, f"ai_report_{stamp}.md")
+
+        variables = "、".join(ctx.variables) if ctx else "（无）"
+        regions = len(ctx.regions) if ctx else 0
+
+        lines = [
+            "# 渤海海洋预报 · AI 分析报告",
+            "",
+            f"- 生成时间：{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"- 模型：{self.config.provider} / {self.config.model}",
+            f"- 预报变量：{variables}",
+            f"- 参与区域：{regions} 个",
+            "",
+            "## 问题",
+            "",
+            self.last_question or "（一键解读）",
+            "",
+            "## 分析结论",
+            "",
+            self.last_answer,
+            "",
+            "## 工具调用轨迹",
+            "",
+            "```",
+            self.last_transcript or "（未调用工具）",
+            "```",
+            "",
+            "> 说明：结论基于当前加载的预报结果自动生成；",
+            "> 若 SST 数据来自备份目录，时相可能与其它变量不一致，结果仅供链路验证。",
+        ]
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines))
+            self._append("assistant", f"报告已导出：{path}")
+        except OSError as e:
+            self._append("error", f"导出失败：{e}")
 
     def _on_error(self, message: str):
         self._append("error", f"分析失败: {message}")
