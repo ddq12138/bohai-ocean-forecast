@@ -3666,7 +3666,7 @@ class MarineApp(QMainWindow):
         """显示关于对话框"""
         QMessageBox.information(self, "关于",
                                 "海洋数据监测预报系统\n\n"
-                                "版本 1.0.0\n"
+                                "版本 2.1\n"
                                 "© 2025 Ocean Data System\n\n"
                                 "本软件用于获取、管理和可视化海洋数据。")
 
@@ -3948,11 +3948,35 @@ except Exception as _theme_err:  # noqa: BLE001
     print(f"提示: 未能加载统一主题({_theme_err})，回退内置样式")
 
 if __name__ == "__main__":
+    import time
+
+    from splash import AnimatedSplashScreen
+
     app = QApplication(sys.argv)
-    app.setFont(QFont("Arial", 9))
+    app.setFont(QFont("Microsoft YaHei UI", 11))
+
+    # 启动闪屏：在构建主窗口期间给出进度反馈
+    splash = AnimatedSplashScreen()
+    splash.set_progress(3, "正在初始化...")
+
     app.setStyleSheet(ocean_style)
+    splash.set_progress(10, "正在创建主窗口...")
 
     main_window = MarineApp()
+
+    # 提前扫描数据，把耗时操作放在闪屏后面
+    splash.set_progress(35, "正在扫描预报数据...")
+    if hasattr(main_window, 'model_prediction_tab'):
+        mp = main_window.model_prediction_tab
+        try:
+            mp.scan_available_dates_and_regions()
+            splash.set_progress(
+                75, f"扫描完成：{len(mp.valid_regions)} 个区域 / {len(mp.available_dates)} 天"
+            )
+        except Exception as e:  # noqa: BLE001
+            splash.set_progress(75, f"扫描跳过：{e}")
+
+    splash.set_progress(85, "正在准备界面控件...")
 
     # 设置关键控件的对象名
     if hasattr(main_window, 'map_canvas'):
@@ -3989,6 +4013,11 @@ if __name__ == "__main__":
                 }
             """)
 
+    splash.set_progress(100, "准备就绪！")
+    app.processEvents()
+    time.sleep(0.3)
+
+    splash.finish(main_window)
     main_window.show()
     sys.exit(app.exec_())
 
