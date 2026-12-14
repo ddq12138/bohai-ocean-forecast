@@ -48,29 +48,31 @@ client-ts/
 
 ## 跑起来
 
-### 1. 先启动后端
+### 方式 A：双击 bat（推荐，不用装 Node）
 
-```powershell
-cd I:\game\forecast_system
-$env:PATH = "D:\Anaconda\Library\bin;" + $env:PATH
-$env:KMP_DUPLICATE_LIB_OK = "TRUE"
-$env:DEEPSEEK_API_KEY = "sk-你的密钥"
-python -m uvicorn service.api:app --host 127.0.0.1 --port 8000
+前提：项目里已有 `I:\game\tools\node` 与 `I:\game\tools\pnpm`（内置运行时，约 110 MB）。
+
+```
+1. 双击 forecast_system\启动服务.bat      → 后端起在 8000
+2. 双击 client-ts\启动前端.bat            → 前端起在 5173
+3. 浏览器打开 http://localhost:5173
 ```
 
-确认：<http://127.0.0.1:8000/health> 返回 `has_results: true`。
+首次运行 `启动前端.bat` 会自动 `pnpm install`（约 1–2 分钟）。
 
-### 2. 再启动前端
+> 如果你的机器上 `tools\` 目录被删掉了，任选其一恢复：
+> - 手动安装 Node.js 18+ 并加入 PATH，然后 `npm i -g pnpm`；
+> - 或把任意一份 Node 便携版放到 `I:\game\tools\node`、pnpm 放到 `I:\game\tools\pnpm`。
+
+### 方式 B：命令行（已装 Node/pnpm 时）
 
 ```powershell
 cd I:\game\client-ts
-pnpm install            # 首次
+pnpm install
 pnpm dev
 ```
 
-打开 <http://localhost:5173>。Vite 会把 `/api` 代理到 `127.0.0.1:8000`，不需要改 CORS。
-
-### 3. 生产构建
+### 生产构建
 
 ```powershell
 pnpm build      # tsc --noEmit && vite build
