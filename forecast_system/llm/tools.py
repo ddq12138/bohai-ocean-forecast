@@ -10,7 +10,18 @@
 
 from __future__ import annotations
 
+import json
+from contextlib import contextmanager
+
 import numpy as np
+
+from .guardrails import Guard
+
+
+@contextmanager
+def _null_span():
+    """tracer 缺失时的占位上下文。"""
+    yield {}
 
 # 变量中英文别名 → 结果字典中的键
 VARIABLE_ALIASES = {
@@ -625,13 +636,22 @@ class ToolRegistry:
     参数:
     enabled : 可选的工具名集合。为 None 表示全部启用；
               界面里可以让用户勾选只开放部分工具，缩窄模型的行动空间。
+    policy  : 工具访问策略（调用预算 / 参数上限 / 是否需确认）；
+              为 None 时使用 guardrails.DEFAULT_POLICY。
+    confirm : 人工确认回调 (tool_name, args) -> bool；
+              为 None 时，需确认的工具会被拒绝执行（非交互场景的安全默认）。
+    tracer  : 可选的 Tracer，用于记录每次工具调用的耗时与结果规模。
     """
 
-    def __init__(self, ctx: ForecastContext, retriever=None, enabled=None):
+    def __init__(self, ctx: ForecastContext, retriever=None, enabled=None,
+                 policy=None, confirm=None, tracer=None):
         self.ctx = ctx
         self.retriever = retriever
         self._tools = {d["name"]: d for d in _TOOL_DEFS}
         self.enabled = set(enabled) if enabled is not None else None
+        self.guard = Guard(policy)
+        self.confirm = confirm
+        self.tracer = tracer
 
     # ---------------- schema ----------------
     def _is_enabled(self, name: str) -> bool:
@@ -657,21 +677,68 @@ class ToolRegistry:
     # ---------------- 执行 ----------------
     def call(self, name: str, arguments: dict) -> dict:
         """
-        执行工具。异常一律转成 {"error": ...} 回传给模型，
-        让模型自行修正参数或换一种问法，而不是让整个对话崩掉。
+        执行工具。所有失败都转成 {"error": ...} 回传给模型，
+        让它自行修正参数或换一种问法，而不是让整个对话崩掉。
+
+        执行前会过三层护栏：工具白名单 → 调用预算/参数夹紧 → 人工确认。
         """
         if name not in self._tools:
             return {"error": f"未知工具 {name!r}。可用工具: {', '.join(self.names())}"}
         if not self._is_enabled(name):
             return {"error": f"工具 {name!r} 已被用户禁用。可用工具: {', '.join(self.names())}"}
-        impl = self._tools[name]["impl"]
+
+        # 1) 预算与参数检查
+        decision = self.guard.check(name, arguments)
+        if not decision.allowed:
+            return {"error": decision.reason, "blocked": True}
+
+        # 2) 需要确认的操作用户点头才跑
+        pol = self.guard.policy_for(name)
+        if pol.requires_confirm and not self._ask_confirm(name, decision.args):
+            self.guard.blocked.append({"tool": name, "reason": "denied_by_user"})
+            return {"error": f"用户拒绝了 {name} 的执行", "denied_by_user": True}
+
+        self.guard.record(name)
+        result = self._execute(name, decision.args)
+
+        if isinstance(result, dict) and "error" not in result and decision.clamped:
+            result["_guard_note"] = "部分参数超出上限，已被夹紧"
+        return result
+
+    def _ask_confirm(self, name: str, args: dict) -> bool:
+        if self.confirm is None:
+            # 没有确认通道时，保守拒绝（防止无人值守场景误触发高成本操作）
+            return False
         try:
+            return bool(self.confirm(name, args))
+        except Exception:
+            return False
+
+    def _execute(self, name: str, args: dict) -> dict:
+        impl = self._tools[name]["impl"]
+        span = (self.tracer.span("tool", name, args=args)
+                if self.tracer is not None else _null_span())
+        try:
+            with span as extra:
+                try:
+                    if name == "retrieve_cases":
+                        out = impl(self.ctx, retriever=self.retriever, **(args or {}))
+                    else:
+                        out = impl(self.ctx, **(args or {}))
+                except ToolError as e:
+                    out = {"error": str(e)}
+                except TypeError as e:
+                    out = {"error": f"参数不匹配: {e}"}
+                except Exception as e:  # noqa: BLE001
+                    out = {"error": f"{type(e).__name__}: {e}"}
+                extra["ok"] = "error" not in out
+                try:
+                    extra["result_size"] = len(json.dumps(out, ensure_ascii=False))
+                except Exception:
+                    pass
+                return out
+        except Exception:
+            # tracer 自身异常不应影响业务
             if name == "retrieve_cases":
-                return impl(self.ctx, retriever=self.retriever, **(arguments or {}))
-            return impl(self.ctx, **(arguments or {}))
-        except ToolError as e:
-            return {"error": str(e)}
-        except TypeError as e:
-            return {"error": f"参数不匹配: {e}"}
-        except Exception as e:  # 工具内部异常不向外扩散
-            return {"error": f"{type(e).__name__}: {e}"}
+                return impl(self.ctx, retriever=self.retriever, **(args or {}))
+            return impl(self.ctx, **(args or {}))

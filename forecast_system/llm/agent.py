@@ -20,8 +20,16 @@ from dataclasses import dataclass, field
 from typing import Callable, List, Optional
 
 from .client import ChatResult, LLMClient, ToolCall
+from .guardrails import scan_injection
 from .prompts import build_messages
 from .tools import ForecastContext, ToolRegistry
+
+
+def _nullctx():
+    """无 tracer 时的空上下文（避免每处都 import nullcontext）。"""
+    from contextlib import nullcontext
+
+    return nullcontext({})
 
 
 @dataclass
@@ -74,13 +82,18 @@ class ForecastAgent:
         max_rounds: int = 5,
         on_event: Optional[Callable[[str, dict], None]] = None,
         enabled_tools=None,
+        policy=None,
+        confirm=None,
+        tracer=None,
     ):
         self.client = client
         self.ctx = ctx
         self.retriever = retriever
-        self.registry = ToolRegistry(ctx, retriever=retriever, enabled=enabled_tools)
+        self.registry = ToolRegistry(ctx, retriever=retriever, enabled=enabled_tools,
+                                     policy=policy, confirm=confirm, tracer=tracer)
         self.max_rounds = max_rounds
         self.on_event = on_event
+        self.tracer = tracer
 
     # ------------------------------------------------------------------
     def _emit(self, event: str, payload: dict) -> None:
@@ -90,14 +103,37 @@ class ForecastAgent:
             except Exception:
                 pass  # 界面回调异常不应中断推理
 
+    def _llm_span(self, round_idx: int):
+        """把一次 LLM 调用包成 span；无 tracer 时退化为空上下文。"""
+        if self.tracer is None:
+            from contextlib import nullcontext
+
+            return nullcontext({})
+        return self.tracer.span("llm", "chat", round=round_idx + 1,
+                                model=self.client.config.model)
+
+    def _scan(self, question: str) -> None:
+        """提示注入启发式扫描：只记录与告警，不阻断（避免误杀正常提问）。"""
+        hits = scan_injection(question)
+        if not hits:
+            return
+        self._emit("injection_suspected", {"hits": hits})
+        if self.tracer is not None:
+            self.tracer.event("injection_suspected", hits=hits, question=question[:200])
+
     # ------------------------------------------------------------------
     def ask(self, question: str, history: Optional[List[dict]] = None) -> AgentResult:
         """处理一次提问，返回最终答案与工具调用轨迹。"""
+        self._scan(question)
+
         # 若提供了检索器，先做一次轻量检索作为背景注入
         retrieved = []
         if self.retriever is not None:
             try:
-                retrieved = self.retriever.retrieve(question, k=3)
+                with (self.tracer.span("rag", "retrieve", query=question[:80])
+                      if self.tracer is not None else _nullctx()) as rg:
+                    retrieved = self.retriever.retrieve(question, k=3)
+                    rg["hits"] = len(retrieved)
             except Exception:
                 retrieved = []
 
@@ -108,7 +144,11 @@ class ForecastAgent:
         for round_idx in range(self.max_rounds):
             self._emit("thinking", {"round": round_idx + 1})
 
-            result: ChatResult = self.client.chat(messages, tools=self.registry.schemas())
+            with self._llm_span(round_idx) as extra:
+                result: ChatResult = self.client.chat(messages, tools=self.registry.schemas())
+                extra["tool_calls"] = len(result.tool_calls)
+                extra["text_len"] = len(result.text or "")
+                extra["finish_reason"] = result.finish_reason
 
             # 没有工具调用 → 这就是最终答案
             if not result.wants_tool:
@@ -176,6 +216,7 @@ class ForecastAgent:
         流式版本：文本增量通过 ``on_delta`` 实时回调，工具调用照常执行。
         ``should_stop`` 返回 True 时在轮次边界中止，用于界面「停止」按钮。
         """
+        self._scan(question)
         retrieved = []
         if self.retriever is not None:
             try:
@@ -193,18 +234,25 @@ class ForecastAgent:
             self._emit("thinking", {"round": round_idx + 1})
 
             text_parts, calls = [], []
-            for ev in self.client.chat_stream_events(messages, tools=self.registry.schemas()):
-                if ev["type"] == "content":
-                    text_parts.append(ev["text"])
-                    if on_delta:
-                        try:
-                            on_delta(ev["text"])
-                        except Exception:
-                            pass
-                elif ev["type"] == "done":
-                    calls = ev["tool_calls"]
-                    if ev["text"] and not text_parts:
+            span_cm = (self.tracer.span("llm", "chat_stream", round=round_idx + 1,
+                                        model=self.client.config.model)
+                       if self.tracer is not None else _nullctx())
+            with span_cm as extra:
+                for ev in self.client.chat_stream_events(
+                        messages, tools=self.registry.schemas()):
+                    if ev["type"] == "content":
                         text_parts.append(ev["text"])
+                        if on_delta:
+                            try:
+                                on_delta(ev["text"])
+                            except Exception:
+                                pass
+                    elif ev["type"] == "done":
+                        calls = ev["tool_calls"]
+                        if ev["text"] and not text_parts:
+                            text_parts.append(ev["text"])
+                extra["tool_calls"] = len(calls)
+                extra["text_len"] = sum(len(t) for t in text_parts)
 
             text = "".join(text_parts)
 

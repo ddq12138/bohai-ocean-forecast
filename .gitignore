@@ -90,3 +90,9 @@ _dist/
 # ---------- 预报运行产物 ----------
 forecast_system/runs/
 
+
+# ---------- 评估与追踪产物 ----------
+runs/evals/
+runs/traces/
+runs/reports/
+

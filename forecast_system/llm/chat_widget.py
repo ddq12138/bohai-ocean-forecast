@@ -21,6 +21,7 @@ import datetime
 import html
 import json
 import os
+import threading
 
 from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtGui import QTextCursor
@@ -50,6 +51,7 @@ from .client import LLMClient
 from .config import PROVIDER_PRESETS, LLMConfig
 from .prompts import build_explain_prompt
 from .rag import build_default_index
+from .tracing import Tracer
 from .tools import ForecastContext, available_tools
 
 
@@ -185,7 +187,7 @@ class AgentWorker(QThread):
     error_signal = pyqtSignal(str)
 
     def __init__(self, question, ctx, retriever, config, history=None,
-                 enabled_tools=None, parent=None):
+                 enabled_tools=None, parent=None, confirm=None, tracer=None):
         super().__init__(parent)
         self.question = question
         self.ctx = ctx
@@ -193,6 +195,8 @@ class AgentWorker(QThread):
         self.config = config
         self.history = history or []
         self.enabled_tools = enabled_tools
+        self.confirm = confirm
+        self.tracer = tracer
 
     def run(self):
         try:
@@ -203,6 +207,8 @@ class AgentWorker(QThread):
                 retriever=self.retriever,
                 on_event=lambda name, payload: self.event_signal.emit(name, payload),
                 enabled_tools=self.enabled_tools,
+                confirm=self.confirm,
+                tracer=self.tracer,
             )
             result = agent.ask_stream(
                 self.question,
@@ -213,6 +219,12 @@ class AgentWorker(QThread):
             self.done_signal.emit(result.answer, result.transcript())
         except Exception as e:
             self.error_signal.emit(f"{type(e).__name__}: {e}")
+        finally:
+            if self.tracer is not None:
+                try:
+                    self.tracer.close()
+                except Exception:
+                    pass
 
 
 # ==========================================================================
@@ -227,6 +239,9 @@ class AIAssistantDock(QDockWidget):
     regions_provider : 无参可调用对象，返回有效区域 id 列表
     record_dir       : 存放 EvaluationRecord.txt 等文件的目录（用于 RAG）
     """
+
+    # 工作线程请求 UI 线程弹确认框
+    confirm_request = pyqtSignal(str, dict)
 
     def __init__(self, parent, results_provider, regions_provider,
                  record_dir=None, title="AI 分析助手",
@@ -252,9 +267,15 @@ class AIAssistantDock(QDockWidget):
         self.last_question = ""
         self.last_answer = ""
         self.last_transcript = ""
+        # 跨线程确认用
+        self._confirm_event = None
+        self._confirm_box = {}
+        self._last_trace = None
+        self.tracer_enabled = True     # 每次运行落一条 JSONL trace
 
         self.setObjectName("aiAssistantDock")
         self._build_ui()
+        self.confirm_request.connect(self._on_confirm_request)
         self._refresh_status()
 
     # ------------------------------------------------------------------
@@ -296,6 +317,14 @@ class AIAssistantDock(QDockWidget):
         row.addWidget(fill_btn)
         quick_layout.addLayout(row)
         layout.addWidget(quick_group)
+
+        # 执行许可（HITL）：默认不允许 AI 触发真实推理
+        self.allow_predict_check = QCheckBox("允许 AI 触发模型推理（会真实占用计算资源，可勾选后免逐次确认）")
+        self.allow_predict_check.setChecked(False)
+        self.allow_predict_check.setToolTip(
+            "不勾选时，AI 每次请求执行 predict_regions 都会弹窗向你确认"
+        )
+        layout.addWidget(self.allow_predict_check)
 
         # 输入行
         input_row = QHBoxLayout()
@@ -406,6 +435,43 @@ class AIAssistantDock(QDockWidget):
             self._append("error", f"模型运行器不可用：{e}")
             return None
 
+    # ------------------------------------------------------------------
+    # 人工确认（HITL）：工作线程 → UI 线程 → 回传结果
+    # ------------------------------------------------------------------
+    def _confirm_from_worker(self, name: str, args: dict) -> bool:
+        """
+        由工作线程调用。危险操作会同步等待 UI 线程弹出确认框。
+        返回 False 时工具不会执行。
+        """
+        if name != "predict_regions":
+            return True
+        if self.allow_predict_check.isChecked():
+            return True
+
+        ev = threading.Event()
+        self._confirm_event = ev
+        self._confirm_box = {}
+        self.confirm_request.emit(name, dict(args or {}))
+        if not ev.wait(timeout=120):
+            return False
+        return bool(self._confirm_box.get("ok"))
+
+    def _on_confirm_request(self, name: str, args: dict):
+        """在 UI 线程弹确认框，并把结果回传给等待中的工作线程。"""
+        ev = self._confirm_event
+        detail = ", ".join(f"{k}={v}" for k, v in args.items()) or "（无参数）"
+        ret = QMessageBox.question(
+            self,
+            "确认执行",
+            f"AI 请求执行高成本操作：\n\n工具：{name}\n参数：{detail}\n\n"
+            f"该操作会真实加载模型并推理，可能耗时数十秒。是否允许？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        self._confirm_box = {"ok": ret == QMessageBox.Yes}
+        if ev is not None:
+            ev.set()
+
     def _push_results(self, results):
         """AI 触发推理后，把新结果写回界面并重绘。"""
         if not results:
@@ -454,9 +520,12 @@ class AIAssistantDock(QDockWidget):
         self.transcript.append('<b style="color:#5eead4">[assistant]</b> ')
 
         self._set_busy(True)
+        tracer = Tracer(run_name="chat") if self.tracer_enabled else None
+        self._last_trace = tracer.path if tracer is not None else None
         self.worker = AgentWorker(
             question, ctx, self.retriever, self.config,
-            history=list(self.history), enabled_tools=self.enabled_tools, parent=self
+            history=list(self.history), enabled_tools=self.enabled_tools,
+            parent=self, confirm=self._confirm_from_worker, tracer=tracer,
         )
         self.worker.event_signal.connect(self._on_event)
         self.worker.delta_signal.connect(self._on_delta)
@@ -548,9 +617,10 @@ class AIAssistantDock(QDockWidget):
         if self._started_at is None:
             return
         cost = (datetime.datetime.now() - self._started_at).total_seconds()
+        trace = f" · trace: {os.path.basename(self._last_trace)}" if self._last_trace else ""
         self.stats_label.setText(
             f"上次请求：耗时 {cost:.1f}s · 工具调用 {self._tool_calls} 次 · "
-            f"输出 {self._streamed_chars} 字符"
+            f"输出 {self._streamed_chars} 字符{trace}"
         )
         self._started_at = None
 
