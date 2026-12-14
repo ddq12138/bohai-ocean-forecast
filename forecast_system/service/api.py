@@ -36,6 +36,7 @@ if _ROOT not in sys.path:
 
 import numpy as np
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -53,6 +54,19 @@ except Exception:  # torch 缺失时服务仍可启动，只是不能跑模型
     ForecastRunner = None
 
 app = FastAPI(title="BOHAI Forecast Agent API", version="1.0.0")
+
+# 允许本地前端（Vite 默认 5173 / preview 4173）跨域访问。
+# 生产环境应改为白名单域名。
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173", "http://127.0.0.1:5173",
+        "http://localhost:4173", "http://127.0.0.1:4173",
+    ],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
 
 # ---------------- 全局上下文（启动时惰性构建） ----------------
 _STATE: Dict[str, Any] = {

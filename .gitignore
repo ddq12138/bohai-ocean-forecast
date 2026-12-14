@@ -99,3 +99,9 @@ runs/reports/
 
 runs/memory/
 
+
+# ---------- TypeScript 客户端 ----------
+client-ts/node_modules/
+client-ts/dist/
+client-ts/.vite/
+
