@@ -79,6 +79,47 @@ pnpm build      # tsc --noEmit && vite build
 pnpm preview    # 预览 dist
 ```
 
+## 常见问题（都是实际踩过的）
+
+### `pnpm : 无法将"pnpm"项识别为 cmdlet`
+
+系统里没装 Node/pnpm。**用 `启动前端.bat`**，它用的是 `I:\game\tools` 里的内置运行时。
+
+如果一定要在命令行里用：
+
+```powershell
+$env:PATH = "I:\game\tools\node\bin;" + $env:PATH
+& "I:\game\tools\node\bin\node.exe" "I:\game\tools\pnpm\bin\pnpm.cjs" dev
+```
+
+### 双击 bat 出现一堆 `不是内部或外部命令`
+
+两个原因（都已修好，你改 bat 时要注意）：
+
+| 原因 | 表现 | 正确做法 |
+|---|---|---|
+| **编码不是 GBK** | 中文变乱码，整行命令被拆碎 | 用 ANSI/GBK 保存，不要 UTF-8 |
+| **换行不是 CRLF** | 命令被从中间截断 | 必须 CRLF |
+
+> 中文 Windows 的 cmd 按 936 代码页解析 .bat，UTF-8 的中文注释会把整个文件撑坏。
+
+### 浏览器打不开 `http://127.0.0.1:5173`
+
+Vite 默认可能只绑 IPv6（`::1`）。本项目已在 `vite.config.ts` 显式绑定 `127.0.0.1`，
+所以 `localhost` 与 `127.0.0.1` 都能访问。
+
+### `'node' 不是内部或外部命令`（pnpm 内部报）
+
+`pnpm` 执行 `vite` 时需要 `node` 在 PATH 上。bat 里已加：
+
+```bat
+set "PATH=%~dp0..\tools\node\bin;%PATH%"
+```
+
+### 前端能开，但 `/api/*` 返回 502
+
+后端没起或端口不对。先确认 http://127.0.0.1:8000/health 可访问。
+
 ## 已验证
 
 | 项 | 结果 |
