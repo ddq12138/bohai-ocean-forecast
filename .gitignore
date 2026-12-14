@@ -96,3 +96,6 @@ runs/evals/
 runs/traces/
 runs/reports/
 
+
+runs/memory/
+

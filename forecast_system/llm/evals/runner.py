@@ -38,6 +38,7 @@ if _ROOT not in sys.path:
 from llm.agent import ForecastAgent                  # noqa: E402
 from llm.client import LLMClient                     # noqa: E402
 from llm.config import LLMConfig                     # noqa: E402
+from llm.graph_agent import GraphAgent               # noqa: E402
 from llm.tools import ForecastContext                # noqa: E402
 
 GOLDEN = os.path.join(_HERE, "golden_set.jsonl")
@@ -151,7 +152,7 @@ def load_golden(limit=0):
     return cases[:limit] if limit else cases
 
 
-def evaluate(cases, use_mock: bool, verbose=True):
+def evaluate(cases, use_mock: bool, verbose=True, use_graph: bool = False):
     ctx = make_context()
     ctx.runner = FakeRunner()
 
@@ -167,17 +168,27 @@ def evaluate(cases, use_mock: bool, verbose=True):
 
     rows = []
     for i, case in enumerate(cases, 1):
-        agent = ForecastAgent(client, ctx, max_rounds=case.get("max_rounds", 3),
-                              confirm=lambda n, a: True)
+        max_rounds = case.get("max_rounds", 3)
+        if use_graph:
+            agent = GraphAgent(client, ctx, max_hops=max(4, max_rounds + 3),
+                               confirm=lambda n, a: True)
+        else:
+            agent = ForecastAgent(client, ctx, max_rounds=max_rounds,
+                                  confirm=lambda n, a: True)
         t0 = time.time()
         try:
-            result = agent.ask(case["question"])
-            answer, steps, rounds = result.answer, result.steps, result.rounds
+            if use_graph:
+                out = agent.ask(case["question"])
+                answer, steps, rounds = out["answer"], out["steps"], out["rounds"]
+                called = [s["name"] for s in steps]
+            else:
+                result = agent.ask(case["question"])
+                answer, steps, rounds = result.answer, result.steps, result.rounds
+                called = [s.name for s in steps]
             err = ""
         except Exception as e:  # noqa: BLE001
-            answer, steps, rounds, err = "", [], 0, f"{type(e).__name__}: {e}"
+            answer, steps, rounds, called, err = "", [], 0, [], f"{type(e).__name__}: {e}"
 
-        called = [s.name for s in steps]
         expected = set(case.get("expected_tools", []))
         forbidden = set(case.get("forbidden_tools", []))
         called_set = set(called)
@@ -229,16 +240,19 @@ def summarize(rows):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mock", action="store_true", help="用规则化假模型，不调真实 API")
+    ap.add_argument("--graph", action="store_true", help="用 LangGraph 多 agent 编排")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
     cases = load_golden(args.limit)
+    mode = "graph" if args.graph else "loop"
     print("=" * 78)
-    print(f"Agent 评估 | {len(cases)} 条用例 | 模式: {'mock' if args.mock else '真实模型'}")
+    print(f"Agent 评估 | {len(cases)} 条用例 | 编排: {mode} | "
+          f"模型: {'mock' if args.mock else '真实'}")
     print("=" * 78)
 
-    rows = evaluate(cases, use_mock=args.mock)
+    rows = evaluate(cases, use_mock=args.mock, use_graph=args.graph)
     s = summarize(rows)
 
     print()
@@ -264,7 +278,7 @@ def main():
 
     out = args.out or os.path.join(
         _ROOT, "runs", "evals",
-        f"eval_{'mock' if args.mock else 'real'}_{time.strftime('%Y%m%d_%H%M%S')}.json")
+        f"eval_{mode}_{'mock' if args.mock else 'real'}_{time.strftime('%Y%m%d_%H%M%S')}.json")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
         json.dump({"summary": s, "rows": rows}, f, ensure_ascii=False, indent=2)

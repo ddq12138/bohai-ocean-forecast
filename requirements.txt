@@ -32,3 +32,14 @@ copernicusmarine>=1.0
 
 # ---- 大模型现象分析 ----
 requests>=2.25
+
+# ---- Agent 编排与记忆 ----
+# 用 LangGraph 实现 Supervisor + 多 Agent 编排；langchain-core 是其依赖
+langgraph>=0.6
+langchain-core>=0.3
+
+# ---- HTTP 服务层 ----
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pydantic>=2.0
+
