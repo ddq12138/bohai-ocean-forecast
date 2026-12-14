@@ -1,36 +1,32 @@
 @echo off
-chcp 65001 >nul
-title æ¸¤æµ·æµ·æ´‹ç¯å¢ƒæ™ºèƒ½é¢„æŠ¥ç³»ç»Ÿ
+chcp 936 >nul
+title ²³º£º£Ñó»·¾³ÖÇÄÜÔ¤±¨ÏµÍ³
 
 rem ============================================================
-rem  ä¸€é”®å¯åŠ¨è„šæœ¬
-rem  1) ä¿®æ­£ Anaconda çš„ DLL æœç´¢è·¯å¾„ï¼ˆå¦åˆ™ numpy/ssl ä¼šæŠ¥ç¼º DLLï¼‰
-rem  2) ç»•è¿‡ Anaconda MKL ä¸ PyTorch OpenMP çš„å†²çª
-rem  3) å¯åŠ¨ä¸»ç•Œé¢
-rem
-rem  ã€AI åˆ†æé¢æ¿ã€‘éœ€è¦ DeepSeek API Keyï¼Œå¡«åœ¨ä¸‹é¢è¿™ä¸€è¡Œå¼•å·é‡Œï¼›
-rem  æˆ–è€…äº‹å…ˆè®¾ç½®å¥½ç³»ç»Ÿç¯å¢ƒå˜é‡ DEEPSEEK_API_KEYã€‚
+rem  Æô¶¯ PyQt ×ÀÃæ¶ËÖ÷½çÃæ
+rem  AI ·ÖÎöÃæ°åĞèÒª DeepSeek API Key
 rem ============================================================
 
 set "PATH=D:\Anaconda\Library\bin;D:\Anaconda\Scripts;D:\Anaconda;%PATH%"
 set "KMP_DUPLICATE_LIB_OK=TRUE"
 set "PYTHONIOENCODING=utf-8"
 
-if "%DEEPSEEK_API_KEY%"=="" (
-    set "DEEPSEEK_API_KEY="
-)
+if "%DEEPSEEK_API_KEY%"=="" set "DEEPSEEK_API_KEY="
 
 cd /d "%~dp0"
 
-if not exist "D:\Anaconda\python.exe" (
-    echo [é”™è¯¯] æœªæ‰¾åˆ° D:\Anaconda\python.exeï¼Œè¯·ä¿®æ”¹æœ¬è„šæœ¬é‡Œçš„ Python è·¯å¾„
-    pause
-    exit /b 1
-)
+if not exist "D:\Anaconda\python.exe" goto no_python
 
-echo æ­£åœ¨å¯åŠ¨ç•Œé¢...
+echo ÕıÔÚÆô¶¯½çÃæ...
 "D:\Anaconda\python.exe" Main_test.py
+goto end
 
+:no_python
+echo [´íÎó] Î´ÕÒµ½ D:\Anaconda\python.exe
+pause
+exit /b 1
+
+:end
 echo.
-echo ç¨‹åºå·²é€€å‡ºã€‚
+echo ³ÌĞòÒÑÍË³ö¡£
 pause

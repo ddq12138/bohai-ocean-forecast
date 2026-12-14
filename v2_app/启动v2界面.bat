@@ -1,33 +1,31 @@
 @echo off
-chcp 65001 >nul
-title æ¸¤æµ·æµ·æ´‹ç¯å¢ƒæ™ºèƒ½é¢„æŠ¥ç³»ç»Ÿ v2.1ï¼ˆ2.0 ç•Œé¢ + AIï¼‰
+chcp 936 >nul
+title ²³º£º£Ñó»·¾³ÖÇÄÜÔ¤±¨ÏµÍ³ v2.1
 
 rem ============================================================
-rem  å¯åŠ¨ v2 ç•Œé¢ï¼ˆæºè‡ª 2.0 çš„ Main.pyï¼Œåç«¯å¤ç”¨ forecast_systemï¼‰
-rem
-rem  ã€AI åˆ†æé¢æ¿ã€‘éœ€è¦ DeepSeek API Key
-rem  åœ¨è¿™é‡Œå¡«ï¼Œæˆ–äº‹å…ˆè®¾ç½®ç³»ç»Ÿç¯å¢ƒå˜é‡ DEEPSEEK_API_KEY
+rem  Æô¶¯ v2 ½çÃæ£¨Ô´×Ô 2.0 µÄ Main.py£¬ºó¶Ë¸´ÓÃ forecast_system£©
 rem ============================================================
 
 set "PATH=D:\Anaconda\Library\bin;D:\Anaconda\Scripts;D:\Anaconda;%PATH%"
 set "KMP_DUPLICATE_LIB_OK=TRUE"
 set "PYTHONIOENCODING=utf-8"
 
-if "%DEEPSEEK_API_KEY%"=="" (
-    set "DEEPSEEK_API_KEY="
-)
+if "%DEEPSEEK_API_KEY%"=="" set "DEEPSEEK_API_KEY="
 
 cd /d "%~dp0"
 
-if not exist "D:\Anaconda\python.exe" (
-    echo [é”™è¯¯] æœªæ‰¾åˆ° D:\Anaconda\python.exe
-    pause
-    exit /b 1
-)
+if not exist "D:\Anaconda\python.exe" goto no_python
 
-echo æ­£åœ¨å¯åŠ¨ v2 ç•Œé¢...
+echo ÕıÔÚÆô¶¯ v2 ½çÃæ...
 "D:\Anaconda\python.exe" Main.py
+goto end
 
+:no_python
+echo [´íÎó] Î´ÕÒµ½ D:\Anaconda\python.exe
+pause
+exit /b 1
+
+:end
 echo.
-echo ç¨‹åºå·²é€€å‡ºã€‚
+echo ³ÌĞòÒÑÍË³ö¡£
 pause

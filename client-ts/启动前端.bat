@@ -1,49 +1,49 @@
 @echo off
-chcp 65001 >nul
-title æ¸¤æµ· Agent æ§åˆ¶å° Â· å‰ç«¯
+chcp 936 >nul
+title ²³º£ Agent ¿ØÖÆÌ¨ - Ç°¶Ë
 
 rem ============================================================
-rem  ä¸€é”®å¯åŠ¨å‰ç«¯å¼€å‘æœåŠ¡å™¨
-rem
-rem  ä½¿ç”¨é¡¹ç›®è‡ªå¸¦çš„ Node ä¸ pnpmï¼ˆtools\ ç›®å½•ï¼‰ï¼Œ
-rem  ä¸éœ€è¦åœ¨ç³»ç»Ÿé‡Œå®‰è£… Node.js / pnpmã€‚
-rem
-rem  å‰æï¼šåç«¯å·²åœ¨ http://127.0.0.1:8000 è¿è¡Œ
-rem        ï¼ˆåœ¨ forecast_system ç›®å½•æ‰§è¡Œ å¯åŠ¨æœåŠ¡.batï¼‰
+rem  Ò»¼üÆô¶¯Ç°¶Ë¿ª·¢·şÎñÆ÷
+rem  Ê¹ÓÃÏîÄ¿×Ô´ø Node Óë pnpm£¨tools Ä¿Â¼£©£¬ÎŞĞèÏµÍ³°²×°
+rem  Ç°Ìá£ººó¶ËÒÑÔÚ http://127.0.0.1:8000 ÔËĞĞ
 rem ============================================================
 
 cd /d "%~dp0"
 
-set "NODE=%~dp0..\tools\node\bin\node.exe"
-set "PNPM=%~dp0..\tools\pnpm\bin\pnpm.cjs"
+set "TOOLS=%~dp0..\tools"
+set "NODE=%TOOLS%\node\bin\node.exe"
+set "PNPM=%TOOLS%\pnpm\bin\pnpm.cjs"
 
-if not exist "%NODE%" (
-    echo [é”™è¯¯] æœªæ‰¾åˆ°å†…ç½® Nodeï¼š%NODE%
-    echo.
-    echo è§£å†³åŠæ³•ï¼ˆäºŒé€‰ä¸€ï¼‰ï¼š
-    echo   1. ç¡®è®¤ I:\game\tools\node\bin\node.exe å­˜åœ¨
-    echo   2. è‡ªå·±å®‰è£… Node.js 18+ åï¼ŒæŠŠ node åŠ å…¥ PATH
-    pause
-    exit /b 1
-)
+if not exist "%NODE%" goto no_node
+
+rem ¹Ø¼ü£ºpnpm Ö´ĞĞ vite Ê±ĞèÒª node ÔÚ PATH ÉÏ£¬·ñÔò±¨¡¸'node' ²»ÊÇÄÚ²¿»òÍâ²¿ÃüÁî¡¹
+set "PATH=%TOOLS%\node\bin;%PATH%"
 
 if not exist "node_modules" (
-    echo æ£€æµ‹åˆ°é¦–æ¬¡è¿è¡Œï¼Œæ­£åœ¨å®‰è£…ä¾èµ–ï¼ˆçº¦ 1-2 åˆ†é’Ÿï¼‰...
+    echo Ê×´ÎÔËĞĞ£¬ÕıÔÚ°²×°ÒÀÀµ£¬Ô¼ 1-2 ·ÖÖÓ...
     "%NODE%" "%PNPM%" install --registry https://registry.npmmirror.com
-    if errorlevel 1 (
-        echo [é”™è¯¯] ä¾èµ–å®‰è£…å¤±è´¥ï¼Œè¯·æ£€æŸ¥ç½‘ç»œ
-        pause
-        exit /b 1
-    )
+    if errorlevel 1 goto install_fail
 )
 
 echo.
-echo å¼€å‘æœåŠ¡å™¨å¯åŠ¨ä¸­ï¼Œæµè§ˆå™¨æ‰“å¼€ï¼šhttp://localhost:5173
-echo å…³é—­æ­¤çª—å£å³åœæ­¢æœåŠ¡ã€‚
+echo ¿ª·¢·şÎñÆ÷Æô¶¯ÖĞ£¬ä¯ÀÀÆ÷´ò¿ª http://localhost:5173
+echo ¹Ø±Õ±¾´°¿Ú¼´Í£Ö¹·şÎñ¡£
 echo.
-
 "%NODE%" "%PNPM%" dev
+goto end
 
+:no_node
+echo [´íÎó] Î´ÕÒµ½ÄÚÖÃ Node: %NODE%
+echo ÇëÈ·ÈÏ I:\game\tools\node\bin\node.exe ´æÔÚ
+pause
+exit /b 1
+
+:install_fail
+echo [´íÎó] ÒÀÀµ°²×°Ê§°Ü£¬Çë¼ì²éÍøÂç
+pause
+exit /b 1
+
+:end
 echo.
-echo å‰ç«¯å·²é€€å‡ºã€‚
+echo Ç°¶ËÒÑÍË³ö¡£
 pause

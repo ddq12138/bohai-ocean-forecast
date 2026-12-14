@@ -1,38 +1,37 @@
 @echo off
-chcp 65001 >nul
-title æ¸¤æµ·æµ·æ´‹é¢„æŠ¥ Â· Agent åç«¯æœåŠ¡
+chcp 936 >nul
+title ²³º£º£ÑóÔ¤±¨ - Agent ºó¶Ë·şÎñ
 
 rem ============================================================
-rem  ä¸€é”®å¯åŠ¨ FastAPI åç«¯ï¼ˆç«¯å£ 8000ï¼‰
-rem
-rem  ã€AI åŠŸèƒ½ã€‘éœ€è¦ DeepSeek API Keyï¼Œå¡«åœ¨ä¸‹é¢çš„å¼•å·é‡Œ
-rem  æˆ–äº‹å…ˆè®¾ç½®ç³»ç»Ÿç¯å¢ƒå˜é‡ DEEPSEEK_API_KEY
+rem  Ò»¼üÆô¶¯ FastAPI ºó¶Ë£¨¶Ë¿Ú 8000£©
+rem  AI ¹¦ÄÜĞèÒª DeepSeek API Key£º
+rem  ÔÚÏÂÃæÒıºÅÀïÌîĞ´£¬»òÊÂÏÈÉèÖÃÏµÍ³»·¾³±äÁ¿ DEEPSEEK_API_KEY
 rem ============================================================
 
 cd /d "%~dp0"
 
-rem ---- Anaconda çš„ DLL è·¯å¾„ï¼ˆä¸è®¾ç½®ä¼šæŠ¥ numpy/ssl ç¼º DLLï¼‰----
 set "PATH=D:\Anaconda\Library\bin;D:\Anaconda\Scripts;D:\Anaconda;%PATH%"
 set "KMP_DUPLICATE_LIB_OK=TRUE"
 set "PYTHONIOENCODING=utf-8"
 
-if "%DEEPSEEK_API_KEY%"=="" (
-    set "DEEPSEEK_API_KEY="
-)
+if "%DEEPSEEK_API_KEY%"=="" set "DEEPSEEK_API_KEY="
 
-if not exist "D:\Anaconda\python.exe" (
-    echo [é”™è¯¯] æœªæ‰¾åˆ° D:\Anaconda\python.exe
-    pause
-    exit /b 1
-)
+if not exist "D:\Anaconda\python.exe" goto no_python
 
-echo å¯åŠ¨åç«¯ï¼šhttp://127.0.0.1:8000
-echo æ¥å£æ–‡æ¡£ï¼šhttp://127.0.0.1:8000/docs
-echo å…³é—­æ­¤çª—å£å³åœæ­¢æœåŠ¡ã€‚
+echo ºó¶ËÆô¶¯ÖĞ...
+echo ½Ó¿ÚµØÖ· http://127.0.0.1:8000
+echo ½Ó¿ÚÎÄµµ http://127.0.0.1:8000/docs
+echo ¹Ø±Õ±¾´°¿Ú¼´Í£Ö¹·şÎñ¡£
 echo.
-
 "D:\Anaconda\python.exe" -m uvicorn service.api:app --host 127.0.0.1 --port 8000
+goto end
 
+:no_python
+echo [´íÎó] Î´ÕÒµ½ D:\Anaconda\python.exe
+pause
+exit /b 1
+
+:end
 echo.
-echo åç«¯å·²é€€å‡ºã€‚
+echo ºó¶ËÒÑÍË³ö¡£
 pause
