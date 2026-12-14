@@ -419,7 +419,7 @@ analyze_prediction_data                        widget:643-687
 
 | 项 | 位置 | 说明 |
 |---|---|---|
-| **DeepSeek API Key（明文）** | `widget:29` | `sk-<REDACTED>`，注释写着"替换为您的API密钥"却直接硬编码提交 |
+| **DeepSeek API Key（明文）** | `widget:29` | `sk-<REDACTED-请使用环境变量>`，注释写着"替换为您的API密钥"却直接硬编码提交 |
 | 同上（旧副本） | `model_prediction_widget_original.py:29` | 同一把 key，泄露面翻倍 |
 | key 传递链 | `widget:682` → `:1076` → `:1257` | 作为构造参数传入线程再拼进 `Authorization: Bearer` |
 | LLM 端点/模型/超参 | `widget:1255`（`https://api.deepseek.com/v1/chat/completions`）、`:1262`（`deepseek-chat`）、`:1267`（`temperature: 1.0`）、`:1268`（`max_tokens: 1000`） | |
@@ -489,7 +489,7 @@ analyze_prediction_data                        widget:643-687
 
 ### 7.1 安全类
 
-1. **明文 API Key 硬编码**：`widget:29`（`sk-<REDACTED>`），并经 `:682`→`:1076`→`:1257` 用于 `Authorization` 头；旧副本 `model_prediction_widget_original.py:29` 同样存在。应改为环境变量/配置文件并立即吊销该 key。
+1. **明文 API Key 硬编码**：`widget:29`（`sk-<REDACTED-请使用环境变量>`），并经 `:682`→`:1076`→`:1257` 用于 `Authorization` 头；旧副本 `model_prediction_widget_original.py:29` 同样存在。应改为环境变量/配置文件并立即吊销该 key。
 2. **未校验的 checkpoint 反序列化**：`torch.load(model_path)` `widget:930` 无 `weights_only=True`（PyTorch 2.6 起默认才算安全），加载来源可被替换的 `.model` 文件存在 pickle 执行风险；同时无 `map_location` 导致 GPU 训练权重无法在 CPU 加载（与 `:950-951` 的 CPU 回退意图冲突）。
 3. **凭据跨线程无锁写入**：`request_credentials` 在 GUI 线程写 worker 字段（`Main_test.py:1427`），worker 在 `:589-593` 忙等读取。
 
