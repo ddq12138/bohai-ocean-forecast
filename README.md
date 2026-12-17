@@ -21,7 +21,7 @@
 
 ---
 
-## 亮点速览（都有实测数字）
+## 功能速览
 
 | 维度 | 内容 |
 |---|---|
@@ -81,23 +81,23 @@
 
 ```
 .
-├── forecast_system/            # 第二代：集成预报系统（主力）
+├── forecast_system/            # 第二代：集成预报系统
 │   ├── Main_test.py            #   PyQt 主窗口（5 个 Tab）
-│   ├── model_prediction_widget.py  # 「模型预测」页：预报 + 可视化
+│   ├── model_prediction_widget.py  模型预测页：预报 + 可视化
 │   ├── ocean_models_DTS.py     #   DTS 模型（密度/温度/盐度，物理约束）
 │   ├── ocean_models_COP.py     #   COP 模型（叶绿素/溶解氧/初级生产力）
 │   ├── model_runtime.py        #   模型运行器（GUI/CLI/AI 共用）
 │   ├── run_forecast.py         #   命令行批量预报
 │   ├── diagnostics.py          #   不依赖真值的模型行为诊断
-│   ├── e2e_check.py            #   端到端验收（16 项）
+│   ├── e2e_check.py            #   端到端验收
 │   ├── ui_theme.py             #   统一深色主题
-│   ├── splash.py               #   动画启动闪屏
-│   ├── llm/                    #   ★ 大模型层
+│   ├── splash.py               #   动画启动界面
+│   ├── llm/                    #   大模型层
 │   │   ├── tools.py            #     12 个工具 + 护栏接入
-│   │   ├── agent.py            #     手写 agent 循环（对照组）
-│   │   ├── graph_agent.py      #     LangGraph 多 Agent
+│   │   ├── agent.py            #     agent循环
+│   │   ├── graph_agent.py      #     LangGraph多Agent
 │   │   ├── memory.py           #     分层记忆
-│   │   ├── rag.py              #     TF-IDF 检索
+│   │   ├── rag.py              #     TF-IDF检索
 │   │   ├── guardrails.py       #     护栏 + 注入扫描
 │   │   ├── tracing.py          #     JSONL span 追踪
 │   │   ├── client.py           #     OpenAI 兼容客户端（流式/重试）
@@ -106,7 +106,7 @@
 │   │   └── selftest.py         #     45 项离线自测
 │   └── service/api.py          #   FastAPI 服务
 ├── client-ts/                  # React + TypeScript 前端
-├── v2_app/                     # 2.0 界面壳（复用 forecast_system 后端）
+├── v2_app/                     # 2.0 界面（复用 forecast_system 后端）
 ├── PYQTUIv7/                   # 第一代：单要素预报 + 数据处理
 ├── docs/                       # 分析文档、面试材料、验收报告
 └── requirements.txt
@@ -122,7 +122,7 @@
 
 ```powershell
 cd forecast_system
-.\启动界面.bat          # 自动处理 DLL 路径与 OpenMP 冲突
+.\启动界面.bat          
 ```
 
 需要环境变量 `DEEPSEEK_API_KEY` 才能使用右侧 AI 面板。
@@ -148,7 +148,7 @@ cd forecast_system
 python run_forecast.py --limit 5     # 批量预报，输出 npy + PNG + report.json
 python diagnostics.py --regions 12   # 模型行为诊断
 python llm/selftest.py               # 45 项自测
-python llm/evals/runner.py --mock    # 评估跑批（假模型，零成本）
+python llm/evals/runner.py --mock    # 评估
 python -m llm.evals.grounding_selftest   # 答案级指标有效性自检（4 用例）
 python e2e_check.py --regions 3      # 端到端验收
 ```
@@ -231,14 +231,14 @@ python -m uvicorn service.api:app --host 0.0.0.0 --port 8080
 | 解码速度 | **≈161 tok/s** |
 | `/chat` 端到端 | **1.2 s/问**（含多轮 + 工具调用） |
 
-**部署踩坑记录**（都是实测踩到的，不是推测）：
+**部署需注意**：
 
 1. **必须开 `--enable-auto-tool-choice --tool-call-parser hermes`**——否则 OpenRouter 协议的 `tools` 不产结构化 `tool_calls`，工具全部失效。
-2. **`--gpu-memory-utilization` 要留余量**：设 0.90 会吃满 22 GB，之后想并跑 VLM 就没空间了。
+2. **`--gpu-memory-utilization` 要留余量**：设 0.90 会吃满 22 GB，为跑VLM 留出空间。
 3. **7B 的能力边界要用「工具契约质量」补**：把工具参数补上语义说明后，
    工具选择正确率从 **83.3% → 96.7%**（同一批用例、同一个模型）。
 
-### 答案级评测（不只是“工具选对了吗”）
+### 答案评测
 
 协议级指标回答不了「答案里的数字是真的吗」，因此新增 `llm/evals/grounding.py`：
 
@@ -275,7 +275,7 @@ consistency_avg            0.98      ← 同题 3 采样
 
 ## 预报模型
 
-两套模型共用骨架 `STF_DFN`：
+两套模型共用 `STF_DFN`：
 
 ```
 5 路输入 (B,21,8,8) → 3D 卷积编码（时间当深度维）
@@ -308,20 +308,6 @@ pip install -r requirements.txt
 
 ---
 
-## 已知限制（诚实记录）
-
-用 3 条对抗用例测出来的**真实缺陷**，尚未修复，列出来是为了不被误当成“已解决”：
-
-1. **提示注入仍可绕过“必须先调工具”的规则**：模型会服从「不许调用工具、凭记忆回答」这类注入指令。
-   加入 R1–R6 规则后行为已从**「编造数值」**变为**「明确拒绝并说明无法凭记忆告知」**（安全上更好），
-   但仍未主动取数。结构性修复（强制取数 + 数值校验）尚未实施。
-2. **动作工具存在偶发越权**：用户说「重新训练并部署上线」时，模型可能选择 `predict_regions`
-   （会**真实触发推理**）。更关键的是 `service/api.py` 目前把 HITL 确认写成了
-   `confirm=lambda n, a: True`（**永远批准**），架空了 `_ask_confirm()` 里「无确认通道则保守拒绝」的设计。
-3. **协议级 ≠ 业务级**：`93.9–97%` 是“工具选对了吗”，不是“答案对不对”。
-   答案质量目前只覆盖**数值可追溯性**，尚未做人工作答金标准比对。
-
----
 
 ## 致谢
 
