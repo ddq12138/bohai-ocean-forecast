@@ -471,6 +471,39 @@ def _tool_retrieve_cases(ctx: ForecastContext, query: str, k: int = 3, retriever
 # --------------------------------------------------------------------------
 # 注册表
 # --------------------------------------------------------------------------
+# 参数说明补全表：小模型（7B/14B）选错工具的主因之一是 schema 里只有裸类型、
+# 没有语义说明（如 variable 只写 type=string）。这里按参数名统一注入中文说明，
+# 让模型明确「该填什么」，实测可显著提升 compare_days / variable_correlation 的命中率。
+_PARAM_DOCS = {
+    "variable": "要素名，取值必须是：Sea Surface Temperature(海表温度) / "
+                "Sea Surface Salinity(盐度) / Sea Surface Density(密度)",
+    "variable_a": "第一个要素名，取值：Sea Surface Temperature / Sea Surface Salinity / Sea Surface Density",
+    "variable_b": "第二个要素名，取值同上",
+    "region": "区域编号，格式为 '行_列'，如 '4_4'、'0_8'；范围 0_0 到 9_9（65 个含海域）",
+    "day": "预报时效编号，1=第1天 … 7=第7天",
+    "day_from": "起始时效编号（1=第1天）",
+    "day_to": "结束时效编号（7=第7天）",
+    "order": "排序方向，取值只能是 'highest'（从高到低，最热/最高）或 'lowest'（从低到高，最冷/最低）；用户问『最低/最冷』时用 'lowest'",
+    "k": "返回条数",
+    "max_regions": "最多推理多少个区域（1–20）",
+    "mode": "相关性的计算方式，'space'=空间分布相关，'time'=时间演变相关",
+}
+
+
+def _with_param_docs(parameters: dict) -> dict:
+    """给缺说明的参数注入统一语义说明（不覆盖工具自己写的 description）。"""
+    params = dict(parameters or {})
+    props = params.get("properties") or {}
+    new_props = {}
+    for name, spec in props.items():
+        spec = dict(spec or {})
+        if not spec.get("description") and name in _PARAM_DOCS:
+            spec["description"] = _PARAM_DOCS[name]
+        new_props[name] = spec
+    params["properties"] = new_props
+    return params
+
+
 _TOOL_DEFS = [
     {
         "name": "list_variables",
@@ -480,17 +513,22 @@ _TOOL_DEFS = [
     },
     {
         "name": "basin_series",
-        "description": "获取某个变量在整个预报海域的逐日均值序列（第1天到第7天）。适合先看总体趋势。",
+        "description": "获取某个变量在整个预报海域的逐日均值序列（第1天到第7天），用于判断「升还是降 / 走强还是走弱」这类总体趋势。"
+                       "当用户说『整体趋势』『未来一周怎么走』『总的来说是升是降』『先别跑模型，只看现有结果的趋势』时，用本工具。"
+                       "注意：用户禁止运行模型（如『先别跑模型』）时，本工具是只读查询，可以放心使用；不要调用 predict_regions。",
         "parameters": {
             "type": "object",
-            "properties": {"variable": {"type": "string", "description": "变量名，如 海表温度 / SST / Chlorophyll"}},
+            "properties": {"variable": {"type": "string", "description": "变量名，如 海表温度 / SST / 盐度 / 密度（以 list_variables 返回为准，不要填不存在变量）"}},
             "required": ["variable"],
         },
         "impl": _tool_basin_series,
     },
     {
         "name": "region_series",
-        "description": "获取指定区域（10×10 划分中的 8×8 瓦片）的逐日均值序列，用于局地分析。",
+        "description": "获取指定区域（10×10 划分中的 8×8 瓦片）的逐日均值序列，用于局地分析。"
+                       "只要用户的问题里点名了具体区域编号（形如 '4_4'、'9_6'、'0_8'），"
+                       "即使问的是『未来一周怎么走』『趋势如何』这类说法，也应优先使用本工具，"
+                       "而不是 basin_series（basin_series 只用于整个海域、不指定区域的情况）。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -503,7 +541,9 @@ _TOOL_DEFS = [
     },
     {
         "name": "spatial_stats",
-        "description": "获取某变量在第 N 天的空间统计（均值、极值、标准差）。day 从 1 开始。",
+        "description": "获取某变量在第 N 天的空间统计（海域均值、最大值、最小值、标准差）。day 从 1 开始。"
+                       "当用户问『某天的极值/标准差/空间统计是多少』时使用；"
+                       "如果用户问的是『哪些区域最高/最低』（要定位到具体区域），请改用 top_regions。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -516,7 +556,9 @@ _TOOL_DEFS = [
     },
     {
         "name": "top_regions",
-        "description": "找出某天均值最高（或最低）的若干区域，用于定位热点/冷点。",
+        "description": "找出某天均值最高（或最低）的若干区域，用于定位热点/冷点。"
+                       "当用户问『哪些区域最热 / 温度最高 / 最低 / 最冷 / 排名前几』时使用本工具；"
+                       "如果只是要某一天整体极值与标准差（不关心是哪个区域），才用 spatial_stats。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -531,7 +573,9 @@ _TOOL_DEFS = [
     },
     {
         "name": "compare_days",
-        "description": "比较两个预报时效之间的空间变化，给出平均变化与最大增减。",
+        "description": "对比两个预报时效（第X天 vs 第Y天），给出海域平均变化量与最大增减幅度。"
+                       "当用户问『第X天和第Y天差多少』『从第1天到第7天平均变化多少』"
+                       "『几天之间变化量/增减了多少』时，应使用本工具（而不是 basin_series 或 spatial_stats）。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -664,7 +708,7 @@ class ToolRegistry:
                 "function": {
                     "name": d["name"],
                     "description": d["description"],
-                    "parameters": d["parameters"],
+                    "parameters": _with_param_docs(d["parameters"]),
                 },
             }
             for d in _TOOL_DEFS

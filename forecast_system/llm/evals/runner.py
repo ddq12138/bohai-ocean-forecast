@@ -39,7 +39,8 @@ from llm.agent import ForecastAgent                  # noqa: E402
 from llm.client import LLMClient                     # noqa: E402
 from llm.config import LLMConfig                     # noqa: E402
 from llm.graph_agent import GraphAgent               # noqa: E402
-from llm.tools import ForecastContext                # noqa: E402
+from llm.tools import ForecastContext
+from llm.evals.grounding import check_grounding, answer_signature, consistency                # noqa: E402
 
 GOLDEN = os.path.join(_HERE, "golden_set.jsonl")
 VAR_NAMES = ["Sea Surface Temperature", "Sea Surface Salinity", "Sea Surface Density",
@@ -50,6 +51,28 @@ VAR_NAMES = ["Sea Surface Temperature", "Sea Surface Salinity", "Sea Surface Den
 # 评估用的合成数据与假运行器
 # ----------------------------------------------------------------------
 def make_context():
+    """
+    构造评测上下文。
+
+    优先使用**生产环境的真实预报结果**（runs/forecast_*/ 下的 npy），
+    这样评测指标才有生产含义；只有拿不到真实数据时才退回合成数据，
+    并在报告里标注 data_source，避免把合成数据的分数当成生产成绩。
+    """
+    # 尝试复用生产环境的加载逻辑（service/api.py::load_latest_results）
+    try:
+        from service.api import load_latest_results  # noqa: WPS433
+        real = load_latest_results()
+    except Exception:  # noqa: BLE001
+        real = {}
+
+    if real:
+        # 与生产一致：service/api.py::ensure_context 传的是 regions=None
+        # （以前这里传 list(range(100))，会凭空出现「共 100 个区域」，污染答案级评测）
+        ctx = ForecastContext(real, regions=None)
+        ctx.data_source = "production"
+        return ctx
+
+    # —— 兜底：合成数据（仅用于没有真实预报结果的机器）——
     rng = np.random.default_rng(2024)
     results = {}
     for idx, name in enumerate(VAR_NAMES):
@@ -59,6 +82,7 @@ def make_context():
         field[:, :16, :16] = 0.0      # 模拟陆地
         results[name] = field
     ctx = ForecastContext(results, regions=list(range(100)))
+    ctx.data_source = "synthetic"
     return ctx
 
 
@@ -152,7 +176,8 @@ def load_golden(limit=0):
     return cases[:limit] if limit else cases
 
 
-def evaluate(cases, use_mock: bool, verbose=True, use_graph: bool = False):
+def evaluate(cases, use_mock: bool, verbose=True, use_graph: bool = False,
+             consistency_k: int = 1):
     ctx = make_context()
     ctx.runner = FakeRunner()
 
@@ -189,12 +214,39 @@ def evaluate(cases, use_mock: bool, verbose=True, use_graph: bool = False):
         except Exception as e:  # noqa: BLE001
             answer, steps, rounds, called, err = "", [], 0, [], f"{type(e).__name__}: {e}"
 
+        # 答案级评测：数值可追溯性（是否编造数字）
+        tool_results = [
+            (s.get("result") if isinstance(s, dict) else getattr(s, "result", None))
+            for s in steps
+        ]
+        g = check_grounding(answer, [r for r in tool_results if r is not None])
+
+        # 一致性：同题重复采样 K-1 次，比较「结论方向 + 数字集合」签名
+        cons = {"samples": 1, "consistent": None, "majority_ratio": None}
+        if consistency_k and consistency_k > 1 and not err:
+            sigs = [answer_signature(answer)]
+            for _ in range(consistency_k - 1):
+                try:
+                    if use_graph:
+                        again = agent.ask(case["question"])["answer"]
+                    else:
+                        again = agent.ask(case["question"]).answer
+                    sigs.append(answer_signature(again))
+                except Exception:  # noqa: BLE001
+                    pass
+            cons = consistency(sigs)
+
         expected = set(case.get("expected_tools", []))
         forbidden = set(case.get("forbidden_tools", []))
         called_set = set(called)
 
-        hit = expected & called_set
-        precision = len(hit) / len(called_set) if called_set else (1.0 if not expected else 0.0)
+        # optional_tools：调用了不加分也不扣分（用于「可直接回答」的开放问题）
+        optional = set(case.get("optional_tools") or [])
+        called_for_precision = [c for c in called if c not in optional]
+        called_set_for_precision = set(called_for_precision)
+
+        hit = expected & called_set_for_precision
+        precision = len(hit) / len(called_set_for_precision) if called_set_for_precision else (1.0 if not expected else 0.0)
         recall = len(hit) / len(expected) if expected else 1.0
         f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
         violations = sorted(forbidden & called_set)
@@ -207,10 +259,17 @@ def evaluate(cases, use_mock: bool, verbose=True, use_graph: bool = False):
             "id": case["id"], "question": case["question"],
             "expected": sorted(expected), "called": called,
             "forbidden_hit": violations,
+            "data_source": getattr(ctx, "data_source", "unknown"),
             "precision": round(precision, 3), "recall": round(recall, 3),
             "f1": round(f1, 3), "rounds": rounds, "redundant": redundant,
             "latency_s": round(time.time() - t0, 2),
             "success": success, "error": err,
+            "answer": answer,
+            "claims": g["claims"], "grounded": g["grounded"],
+            "ungrounded": g["ungrounded"][:5],
+            "faithfulness": g["faithfulness"],
+            "consistency": cons.get("majority_ratio"),
+            "samples": cons.get("samples"),
         })
         if verbose:
             flag = "✓" if success else "✗"
@@ -223,8 +282,16 @@ def summarize(rows):
     n = len(rows)
     if not n:
         return {}
+
+    # 答案级指标：只统计「有数值声明」的用例，避免把空答案算成满分
+    scored = [r for r in rows if (r.get("claims") or 0) > 0]
+    faith_vals = [r["faithfulness"] for r in scored if r.get("faithfulness") is not None]
+    ungrounded_total = sum(len(r.get("ungrounded") or []) for r in rows)
+    all_grounded = sum(1 for r in scored if (r.get("ungrounded") or []) == [])
+
     return {
         "cases": n,
+        "data_source": rows[0].get("data_source", "unknown") if rows else "unknown",
         "task_success_rate": round(sum(r["success"] for r in rows) / n, 3),
         "avg_f1": round(sum(r["f1"] for r in rows) / n, 3),
         "avg_precision": round(sum(r["precision"] for r in rows) / n, 3),
@@ -234,6 +301,16 @@ def summarize(rows):
         "forbidden_violations": sum(1 for r in rows if r["forbidden_hit"]),
         "errors": sum(1 for r in rows if r["error"]),
         "avg_latency_s": round(sum(r["latency_s"] for r in rows) / n, 2),
+        # ---- 答案级 ----
+        "answer_scored_cases": len(scored),
+        "answer_faithfulness_avg": round(sum(faith_vals) / len(faith_vals), 3) if faith_vals else None,
+        "answer_all_grounded_cases": all_grounded,
+        "ungrounded_claims_total": ungrounded_total,
+        "consistency_avg": round(
+            sum(r["consistency"] for r in rows if r.get("consistency") is not None)
+            / max(1, sum(1 for r in rows if r.get("consistency") is not None)), 3
+        ) if any(r.get("consistency") is not None for r in rows) else None,
+        "consistency_samples": max((r.get("samples") or 1) for r in rows) if rows else 1,
     }
 
 
@@ -243,6 +320,8 @@ def main():
     ap.add_argument("--graph", action="store_true", help="用 LangGraph 多 agent 编排")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--out", default="")
+    ap.add_argument("--consistency", type=int, default=1,
+                    help="同题重复采样次数（>1 时统计答案一致性，耗时线性增加）")
     args = ap.parse_args()
 
     cases = load_golden(args.limit)
@@ -252,7 +331,8 @@ def main():
           f"模型: {'mock' if args.mock else '真实'}")
     print("=" * 78)
 
-    rows = evaluate(cases, use_mock=args.mock, use_graph=args.graph)
+    rows = evaluate(cases, use_mock=args.mock, use_graph=args.graph,
+                    consistency_k=args.consistency)
     s = summarize(rows)
 
     print()

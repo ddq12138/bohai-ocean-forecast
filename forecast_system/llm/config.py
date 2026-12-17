@@ -70,6 +70,16 @@ class LLMConfig:
             model=os.environ.get("LLM_MODEL") or preset["model"],
             api_key=api_key.strip(),
         )
+
+        # 可选：用环境变量覆盖温度（评测时设 LLM_TEMPERATURE=0 可消除采样噪声，
+        # 生产对话保持 0.3 更自然）
+        _temp = os.environ.get("LLM_TEMPERATURE")
+        if _temp:
+            try:
+                cfg = replace(cfg, temperature=float(_temp))
+            except ValueError:
+                pass
+
         return replace(cfg, **overrides) if overrides else cfg
 
     # ---------------- 查询 ----------------

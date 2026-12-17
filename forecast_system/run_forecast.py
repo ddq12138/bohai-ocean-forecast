@@ -111,7 +111,10 @@ def main():
     parser.add_argument("--regions", nargs="*", help="指定区域，如 0_8 4_4")
     parser.add_argument("--limit", type=int, default=0, help="只跑前 N 个区域")
     parser.add_argument("--out", default=None, help="输出目录")
+    parser.add_argument("--device", default=None, choices=["cpu", "cuda"],
+                        help="推理设备，默认自动（有 CUDA 用 CUDA）")
     args = parser.parse_args()
+    device_arg = args.device
 
     root = os.path.dirname(os.path.abspath(__file__))
     os.chdir(root)  # 模型内部使用相对路径，必须切到工程根目录
@@ -131,7 +134,12 @@ def main():
     print("=" * 74)
     print(f"渤海海洋预报 —— DTS 组离线推理")
     print(f"模型目录: {MODEL_DIR}  |  权重 {len(model_files)} 个  |  本次运行 {len(regions)} 个区域")
-    print(f"设备: CPU  |  输入窗口 {WINDOW} 天  |  预报时效 {HORIZON} 天  |  网格 {GRID}×{GRID}")
+    device = device_arg or ("cuda" if torch.cuda.is_available() else "cpu")
+    if device == "cuda":
+        print(f"设备: CUDA ({torch.cuda.get_device_name(0)})  |  "
+              f"输入窗口 {WINDOW} 天  |  预报时效 {HORIZON} 天  |  网格 {GRID}×{GRID}")
+    else:
+        print(f"设备: CPU  |  输入窗口 {WINDOW} 天  |  预报时效 {HORIZON} 天  |  网格 {GRID}×{GRID}")
     print(f"输出目录: {out_dir}")
     print("=" * 74)
 
@@ -160,13 +168,16 @@ def main():
                 report["skipped"].append({"region": region, "reason": note})
                 continue
 
-            model = Model_DTS(region, mode="legacy", device="cpu")
+            model = Model_DTS(region, mode="legacy", device=device)
             model_path = os.path.join(MODEL_DIR, f"{region}.model")
             n_missing, n_unexpected = load_weights(model, model_path)
             model.eval()
 
+            # 输入张量必须与模型在同一设备上
+            on_device = tuple(t.to(device) for t in inputs)
+
             with torch.no_grad():
-                xd, xt, xs = model(*inputs)
+                xd, xt, xs = model(*on_device)
 
             outs = {
                 "Sea Surface Density": xd[0].cpu().numpy(),

@@ -254,3 +254,22 @@ def traces_latest():
         return {"error": "还没有 trace"}
     path = os.path.join(d, files[0])
     return {"file": files[0], "summary": summarize_trace(load_trace(path))}
+
+
+# ----------------------------------------------------------------------
+# 托管前端静态文件（可选）
+#
+# 把 client-ts 的构建产物放到 service/static/ 后，FastAPI 会直接提供页面，
+# 于是服务器**不需要安装 Node**，也不必开第二个端口：
+#   浏览器访问 http://<host>:8000/ 即是前端，接口同源（无 CORS 问题）
+#
+# 构建方式（在 client-ts 目录）：
+#   $env:VITE_API_BASE = "" ; pnpm build
+# 然后执行本目录下的 copy_frontend.ps1（或手动复制 dist/* 到 service/static/）
+# ----------------------------------------------------------------------
+_STATIC_DIR = os.path.join(_HERE, "static")
+if os.path.isdir(_STATIC_DIR):
+    from fastapi.staticfiles import StaticFiles
+
+    # 注意：必须在所有 API 路由之后 mount，否则会遮蔽 /health 等接口
+    app.mount("/", StaticFiles(directory=_STATIC_DIR, html=True), name="frontend")
